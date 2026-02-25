@@ -1,3 +1,5 @@
+"""Authentication utilities for upstream token handling."""
+
 from __future__ import annotations
 
 import base64
@@ -13,6 +15,8 @@ from .logging_utils import Logger
 
 
 class UpstreamAuthProvider:
+    """Provides OAuth2 or static token authentication for upstream LLM service."""
+
     def __init__(self, cfg: ProxyConfig, logger: Logger):
         self._cfg = cfg
         self._logger = logger
@@ -22,6 +26,7 @@ class UpstreamAuthProvider:
 
     @property
     def mode(self) -> str:
+        """Return the active upstream auth mode."""
         if self._cfg.has_upstream_oauth():
             return "oauth2_client_credentials"
         if self._cfg.has_static_upstream_token():
@@ -30,20 +35,27 @@ class UpstreamAuthProvider:
 
     @property
     def can_refresh(self) -> bool:
+        """Return whether the provider can refresh credentials automatically."""
         return self._cfg.has_upstream_oauth()
 
     def is_configured(self) -> bool:
+        """Return whether any upstream auth method is configured."""
         return self._cfg.has_upstream_auth()
 
     def get_bearer_token(self, *, force_refresh: bool = False) -> str:
+        """Return an upstream bearer token, refreshing OAuth tokens when needed."""
         # Prefer OAuth2 when credentials are configured because it supports auto-renewal.
         if self._cfg.has_upstream_oauth():
             return self._get_oauth_bearer_token(force_refresh=force_refresh)
         if self._cfg.has_static_upstream_token():
             return self._cfg.upstream_key
-        raise RuntimeError("missing upstream auth (configure SERPRO_LLM_* OAuth2 vars or SERPRO_LLM_ACCESS_TOKEN)")
+        raise RuntimeError(
+            "missing upstream auth (configure SERPRO_LLM_* OAuth2 vars "
+            "or SERPRO_LLM_ACCESS_TOKEN)"
+        )
 
     def _get_oauth_bearer_token(self, *, force_refresh: bool = False) -> str:
+        """Fetch or reuse a cached OAuth bearer token."""
         with self._lock:
             now = time.time()
             refresh_threshold = self._expires_at_epoch - max(0, self._cfg.upstream_oauth_refresh_skew_secs)
@@ -80,18 +92,27 @@ class UpstreamAuthProvider:
             return self._access_token
 
     def _request_oauth_token(self) -> dict:
+        """Request an OAuth token, retrying with body credentials if needed."""
         try:
             return self._request_oauth_token_once(use_basic_auth=True)
         except HTTPError as exc:
             # Some providers accept only credentials in the form body.
             if exc.code not in (400, 401):
                 raise
-            self._logger.log("warn", "oauth_token_basic_auth_failed_retrying_with_body_credentials", status=exc.code)
+            self._logger.log(
+                "warn",
+                "oauth_token_basic_auth_failed_retrying_with_body_credentials",
+                status=exc.code,
+            )
             return self._request_oauth_token_once(use_basic_auth=False)
 
     def _request_oauth_token_once(self, *, use_basic_auth: bool) -> dict:
+        """Perform one OAuth token request using basic auth or body credentials."""
         form = {"grant_type": "client_credentials"}
-        headers = {"Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json"}
+        headers = {
+            "Content-Type": "application/x-www-form-urlencoded",
+            "Accept": "application/json",
+        }
 
         if use_basic_auth:
             basic = base64.b64encode(

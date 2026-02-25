@@ -162,6 +162,7 @@ poetry.lock
 - `PROXY_DEBUG=1`
 - `PROXY_LOG_JSON=1`
 - `PROXY_UPSTREAM_TIMEOUT` (default `180`)
+- `PROXY_TOKENIZER_MODE` (default `model-aware`; opções: `model-aware`, `heuristic`)
 - `PROXY_TRACE_TOOLS=1`
 - `PROXY_FORCE_TOOL_CHOICE=required`
 - `PROXY_RETRY_TOOL_HALLUCINATION=1`

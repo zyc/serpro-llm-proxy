@@ -1,3 +1,5 @@
+"""Fake SERPRO/OpenAI upstream used by proxy end-to-end tests."""
+
 from __future__ import annotations
 
 import json
@@ -6,6 +8,10 @@ import time
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler
 from urllib.parse import parse_qs, urlsplit
+
+# pylint: disable=missing-class-docstring,missing-function-docstring
+# pylint: disable=too-many-instance-attributes,invalid-name,inconsistent-return-statements
+# pylint: disable=too-many-locals,too-many-return-statements,too-many-branches,too-many-statements
 
 
 @dataclass
@@ -127,8 +133,14 @@ def make_fake_upstream_handler(state: FakeUpstreamState):
                 state.set_last_chat_payload(payload)
                 messages = payload.get("messages") or []
                 has_tools = bool(payload.get("tools"))
-                has_tool_result = any(m.get("role") == "tool" for m in messages if isinstance(m, dict))
-                tool_contents = [str(m.get("content", "")) for m in messages if isinstance(m, dict) and m.get("role") == "tool"]
+                has_tool_result = any(
+                    m.get("role") == "tool" for m in messages if isinstance(m, dict)
+                )
+                tool_contents = [
+                    str(m.get("content", ""))
+                    for m in messages
+                    if isinstance(m, dict) and m.get("role") == "tool"
+                ]
                 has_permission_tool_error = any(
                     "[tool_error]" in c and ("permission" in c.lower() or "sandbox" in c.lower()) for c in tool_contents
                 )
@@ -140,14 +152,26 @@ def make_fake_upstream_handler(state: FakeUpstreamState):
                             {
                                 "id": "call_retry_after_permission",
                                 "type": "function",
-                                "function": {"name": "read", "arguments": json.dumps({"path": "README.md"})},
+                                "function": {
+                                    "name": "read",
+                                    "arguments": json.dumps({"path": "README.md"}),
+                                },
                             }
                         ]
                         return self._write_json(
                             200,
                             {
                                 "id": "chatcmpl_permission_retry",
-                                "choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": "", "tool_calls": tool_calls}}],
+                                "choices": [
+                                    {
+                                        "finish_reason": "tool_calls",
+                                        "message": {
+                                            "role": "assistant",
+                                            "content": "",
+                                            "tool_calls": tool_calls,
+                                        },
+                                    }
+                                ],
                                 "usage": {"prompt_tokens": 120, "completion_tokens": 12},
                                 "model": model,
                             },
@@ -156,7 +180,17 @@ def make_fake_upstream_handler(state: FakeUpstreamState):
                         200,
                         {
                             "id": "chatcmpl_permission_apology",
-                            "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "Desculpe, houve permission denied e não posso continuar."}}],
+                            "choices": [
+                                {
+                                    "finish_reason": "stop",
+                                    "message": {
+                                        "role": "assistant",
+                                        "content": (
+                                            "Desculpe, houve permission denied e não posso continuar."
+                                        ),
+                                    },
+                                }
+                            ],
                             "usage": {"prompt_tokens": 100, "completion_tokens": 20},
                             "model": model,
                         },
@@ -179,7 +213,12 @@ def make_fake_upstream_handler(state: FakeUpstreamState):
                                                     {
                                                         "id": "call_retry_after_hallucination",
                                                         "type": "function",
-                                                        "function": {"name": "read", "arguments": json.dumps({"path": "README.md"})},
+                                                        "function": {
+                                                            "name": "read",
+                                                            "arguments": json.dumps(
+                                                                {"path": "README.md"}
+                                                            ),
+                                                        },
                                                     }
                                                 ],
                                             },
@@ -200,7 +239,8 @@ def make_fake_upstream_handler(state: FakeUpstreamState):
                                             "role": "assistant",
                                             "content": (
                                                 "We need to follow plan mode and call AskUserQuestion.\n"
-                                                '{"questions":[{"header":"Exploration permission","multiSelect":false}]}'
+                                                '{"questions":[{"header":"Exploration permission",'
+                                                '"multiSelect":false}]}'
                                             ),
                                         },
                                     }
@@ -236,7 +276,16 @@ def make_fake_upstream_handler(state: FakeUpstreamState):
                             200,
                             {
                                 "id": "chatcmpl_fake_multi_tools",
-                                "choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": "", "tool_calls": tool_calls}}],
+                                "choices": [
+                                    {
+                                        "finish_reason": "tool_calls",
+                                        "message": {
+                                            "role": "assistant",
+                                            "content": "",
+                                            "tool_calls": tool_calls,
+                                        },
+                                    }
+                                ],
                                 "usage": {"prompt_tokens": 100, "completion_tokens": 20},
                                 "model": model,
                             },
@@ -251,21 +300,36 @@ def make_fake_upstream_handler(state: FakeUpstreamState):
                         {
                             "id": "call_fake_1",
                             "type": "function",
-                            "function": {"name": fn_name, "arguments": json.dumps({arg_key: "ping"})},
+                            "function": {
+                                "name": fn_name,
+                                "arguments": json.dumps({arg_key: "ping"}),
+                            },
                         }
                     ]
                     return self._write_json(
                         200,
                         {
                             "id": "chatcmpl_fake_tools",
-                            "choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": "", "tool_calls": tool_calls}}],
+                            "choices": [
+                                {
+                                    "finish_reason": "tool_calls",
+                                    "message": {
+                                        "role": "assistant",
+                                        "content": "",
+                                        "tool_calls": tool_calls,
+                                    },
+                                }
+                            ],
                             "usage": {"prompt_tokens": 100, "completion_tokens": 10},
                             "model": model,
                         },
                     )
 
                 if has_tool_result:
-                    tool_msg = next((m for m in reversed(messages) if isinstance(m, dict) and m.get("role") == "tool"), {})
+                    tool_msg = next(
+                        (m for m in reversed(messages) if isinstance(m, dict) and m.get("role") == "tool"),
+                        {},
+                    )
                     text = f"tool_result:{tool_msg.get('content', '')}"
                 else:
                     text = "OK"
@@ -281,7 +345,7 @@ def make_fake_upstream_handler(state: FakeUpstreamState):
 
             self._write_json(404, {"error": "not_found"})
 
-        def log_message(self, fmt, *args):  # pragma: no cover
+        def log_message(self, format, *args):  # pragma: no cover  # pylint: disable=unused-argument,redefined-builtin
             return
 
     return Handler

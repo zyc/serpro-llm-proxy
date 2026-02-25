@@ -1,3 +1,5 @@
+"""End-to-end tests against a fake upstream server for proxy behavior validation."""
+
 from __future__ import annotations
 
 import time
@@ -13,6 +15,8 @@ from anthropic_serpro_llm_proxy.server import make_handler
 from tests.conftest import find_free_port, http_json, http_text, running_http_server
 
 from .fake_upstream import FakeUpstreamState, make_fake_upstream_handler
+
+# pylint: disable=missing-function-docstring
 
 
 def _proxy_cfg(
@@ -60,7 +64,10 @@ def _running_proxy_against_fake(
             oauth_refresh_skew_secs=oauth_refresh_skew_secs,
             retry_tool_hallucination=retry_tool_hallucination,
         )
-        proxy_server = ThreadingHTTPServer((cfg.host, cfg.port), make_handler(cfg, Logger(debug_enabled=False, json_output=False)))
+        proxy_server = ThreadingHTTPServer(
+            (cfg.host, cfg.port),
+            make_handler(cfg, Logger(debug_enabled=False, json_output=False)),
+        )
         with running_http_server(proxy_server):
             yield state, f"http://{cfg.host}:{cfg.port}"
 
@@ -195,6 +202,36 @@ def test_tool_call_roundtrip_and_stream_sse():
 
 
 @pytest.mark.e2e
+def test_translates_tool_choice_any_and_disable_parallel_tool_use_for_upstream():
+    state = FakeUpstreamState()
+    with _running_proxy_against_fake(state) as (fake, proxy_url):
+        status, body = http_json(
+            "POST",
+            f"{proxy_url}/v1/messages",
+            payload={
+                "model": "gpt-oss-120b",
+                "max_tokens": 64,
+                "messages": [{"role": "user", "content": "Use alguma ferramenta obrigatoriamente."}],
+                "tools": [
+                    {
+                        "name": "Bash",
+                        "description": "Run command",
+                        "input_schema": {"type": "object", "properties": {"cmd": {"type": "string"}}},
+                    }
+                ],
+                "tool_choice": {"type": "any"},
+                "disable_parallel_tool_use": True,
+            },
+            headers={"anthropic-version": "2023-06-01"},
+        )
+        assert status == 200
+        assert body["stop_reason"] == "tool_use"
+        assert fake.last_chat_payload is not None
+        assert fake.last_chat_payload.get("tool_choice") == "required"
+        assert fake.last_chat_payload.get("parallel_tool_calls") is False
+
+
+@pytest.mark.e2e
 def test_multiple_tool_calls_roundtrip_supports_subagent_style_flow():
     state = FakeUpstreamState(multi_tool_calls_mode=True)
     with _running_proxy_against_fake(state) as (_, proxy_url):
@@ -205,10 +242,23 @@ def test_multiple_tool_calls_roundtrip_supports_subagent_style_flow():
             payload={
                 "model": "gpt-oss-120b",
                 "max_tokens": 128,
-                "messages": [{"role": "user", "content": "Use múltiplas ferramentas em paralelo se fizer sentido."}],
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": "Use múltiplas ferramentas em paralelo se fizer sentido.",
+                    }
+                ],
                 "tools": [
-                    {"name": "Read", "description": "Read file", "input_schema": {"type": "object", "properties": {"path": {"type": "string"}}}},
-                    {"name": "Bash", "description": "Run command", "input_schema": {"type": "object", "properties": {"cmd": {"type": "string"}}}},
+                    {
+                        "name": "Read",
+                        "description": "Read file",
+                        "input_schema": {"type": "object", "properties": {"path": {"type": "string"}}},
+                    },
+                    {
+                        "name": "Bash",
+                        "description": "Run command",
+                        "input_schema": {"type": "object", "properties": {"cmd": {"type": "string"}}},
+                    },
                 ],
             },
             headers=headers,
@@ -251,8 +301,14 @@ def test_multimodal_image_request_is_translated_to_openai_image_url_parts():
         assert fake.last_chat_payload is not None
         user_msg = next(m for m in fake.last_chat_payload["messages"] if m["role"] == "user")
         parts = user_msg["content"]
-        assert any(p.get("type") == "image_url" and p["image_url"]["url"].startswith("data:image/png;base64,") for p in parts)
-        assert any(p.get("type") == "image_url" and p["image_url"]["url"] == "https://example.com/img.png" for p in parts)
+        assert any(
+            p.get("type") == "image_url" and p["image_url"]["url"].startswith("data:image/png;base64,")
+            for p in parts
+        )
+        assert any(
+            p.get("type") == "image_url" and p["image_url"]["url"] == "https://example.com/img.png"
+            for p in parts
+        )
 
 
 @pytest.mark.e2e
@@ -329,8 +385,16 @@ def test_longer_multi_turn_tool_sequence_preserves_tool_errors():
                     },
                 ],
                 "tools": [
-                    {"name": "bash", "description": "Exec", "input_schema": {"type": "object", "properties": {"cmd": {"type": "string"}}}},
-                    {"name": "read", "description": "Read", "input_schema": {"type": "object", "properties": {"path": {"type": "string"}}}},
+                    {
+                        "name": "bash",
+                        "description": "Exec",
+                        "input_schema": {"type": "object", "properties": {"cmd": {"type": "string"}}},
+                    },
+                    {
+                        "name": "read",
+                        "description": "Read",
+                        "input_schema": {"type": "object", "properties": {"path": {"type": "string"}}},
+                    },
                 ],
             },
             headers=headers,
@@ -370,8 +434,16 @@ def test_permission_denied_tool_result_can_trigger_retry_with_required_tool_choi
                     },
                 ],
                 "tools": [
-                    {"name": "bash", "description": "Exec", "input_schema": {"type": "object", "properties": {"cmd": {"type": "string"}}}},
-                    {"name": "read", "description": "Read", "input_schema": {"type": "object", "properties": {"path": {"type": "string"}}}},
+                    {
+                        "name": "bash",
+                        "description": "Exec",
+                        "input_schema": {"type": "object", "properties": {"cmd": {"type": "string"}}},
+                    },
+                    {
+                        "name": "read",
+                        "description": "Read",
+                        "input_schema": {"type": "object", "properties": {"path": {"type": "string"}}},
+                    },
                 ],
             },
             headers={"anthropic-version": "2023-06-01"},
@@ -390,9 +462,18 @@ def test_tool_hallucination_pseudo_json_can_trigger_retry_with_required_tool_cho
             payload={
                 "model": "gpt-oss-120b",
                 "max_tokens": 128,
-                "messages": [{"role": "user", "content": "Peça confirmação ao usuário usando a tool apropriada."}],
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": "Peça confirmação ao usuário usando a tool apropriada.",
+                    }
+                ],
                 "tools": [
-                    {"name": "read", "description": "Read", "input_schema": {"type": "object", "properties": {"path": {"type": "string"}}}},
+                    {
+                        "name": "read",
+                        "description": "Read",
+                        "input_schema": {"type": "object", "properties": {"path": {"type": "string"}}},
+                    },
                     {
                         "name": "request_user_input",
                         "description": "Ask user",

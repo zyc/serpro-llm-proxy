@@ -1,29 +1,68 @@
+"""Translation helpers between Anthropic-compatible and OpenAI-compatible payloads."""
+
 from __future__ import annotations
 
 import json
+import math
 import uuid
 from dataclasses import dataclass
 
 
 @dataclass
 class TranslationOptions:
+    """Options that alter request translation behavior."""
+
     inject_tool_discipline: bool = True
     force_tool_choice: str = ""
 
 
 class TranslationError(ValueError):
-    pass
+    """Raised when a request/response payload cannot be translated safely."""
 
 
 def anthropic_error(err_type: str, message: str) -> dict:
+    """Return an Anthropic-compatible error payload."""
     return {"type": "error", "error": {"type": err_type, "message": message}}
 
 
-def estimate_input_tokens(messages: list, system) -> int:
-    def est_text(text: str) -> int:
-        return max(1, (len(text) + 3) // 4) if text else 0
+def _normalized_tokenizer_mode(tokenizer_mode: str | None) -> str:
+    mode = (tokenizer_mode or "model-aware").strip().lower().replace("_", "-")
+    if mode in ("model-aware", "heuristic"):
+        return mode
+    return "model-aware"
 
-    def est_block(block: dict) -> int:
+
+def _text_chars_per_token(model: str | None, tokenizer_mode: str) -> float:
+    if _normalized_tokenizer_mode(tokenizer_mode) == "heuristic":
+        return 4.0
+
+    name = (model or "").strip().lower()
+    if not name:
+        return 4.0
+    if "mistral" in name or "mixtral" in name:
+        # SentencePiece-based families tend to tokenize Portuguese a bit denser.
+        return 3.6
+    if "gpt-oss" in name or "llama" in name:
+        return 3.8
+    if name.startswith("gpt-") or name.startswith("o"):
+        return 4.0
+    return 4.0
+
+
+def estimate_input_tokens(
+    messages: list,
+    system,
+    *,
+    model: str | None = None,
+    tokenizer_mode: str = "model-aware",
+) -> int:
+    """Estimate token usage for `count_tokens` compatibility (heuristic/model-aware heuristic)."""
+    chars_per_token = _text_chars_per_token(model, tokenizer_mode)
+
+    def est_text(text: str) -> int:
+        return max(1, int(math.ceil(len(text) / chars_per_token))) if text else 0
+
+    def est_block(block: dict) -> int:  # pylint: disable=too-many-return-statements
         btype = block.get("type")
         if btype == "text":
             return est_text(block.get("text", ""))
@@ -63,6 +102,7 @@ def estimate_input_tokens(messages: list, system) -> int:
 
 
 def anthropic_system_to_openai_messages(system):
+    """Convert Anthropic system content into OpenAI-style system messages."""
     out = []
     if isinstance(system, str) and system.strip():
         out.append({"role": "system", "content": system})
@@ -110,33 +150,46 @@ def _looks_like_plan_mode(system) -> bool:
 
 
 def _tool_discipline_system_message():
+    """Inject a guardrail system message encouraging real tool calls."""
     return {
         "role": "system",
         "content": (
             "If tools are available and relevant, call a tool instead of claiming no access or simulating actions. "
             "Do not pretend to run commands, browse, fetch, or inspect files. Emit tool calls when needed. "
             "If a tool call fails due to sandbox, permission, access denied, or similar execution constraints, "
-            "prefer another tool call (or an adjusted command) when appropriate rather than stopping with a generic apology."
+            "prefer another tool call (or an adjusted command) when appropriate rather than stopping with a "
+            "generic apology."
         ),
     }
 
 
 def _plan_mode_followup_system_message():
+    """Inject a plan-mode reminder about requesting user confirmation."""
     return {
         "role": "system",
         "content": (
-            "You are operating in plan mode. Do not silently end after a substantial plan/analysis/review if a natural next step "
-            "requires user confirmation. When the `request_user_input` tool is available, prefer using it at the end to ask a short "
-            "keyboard-select question about next action (for example: implement now, refine scope, or stop). Avoid repeated prompts "
-            "if the user already gave a clear next step."
+            "You are operating in plan mode. Do not silently end after a substantial plan/analysis/review "
+            "if a natural next step requires user confirmation. When the `request_user_input` tool is "
+            "available, prefer using it at the end to ask a short keyboard-select question about next "
+            "action (for example: implement now, refine scope, or stop). Avoid repeated prompts if the "
+            "user already gave a clear next step."
         ),
     }
 
 
 def _image_block_to_openai_part(block: dict):
+    """Map an Anthropic image block into an OpenAI multimodal content part."""
     source = block.get("source") or {}
     if source.get("type") == "base64":
-        return {"type": "image_url", "image_url": {"url": f"data:{source.get('media_type', 'image/png')};base64,{source.get('data', '')}"}}
+        return {
+            "type": "image_url",
+            "image_url": {
+                "url": (
+                    f"data:{source.get('media_type', 'image/png')};base64,"
+                    f"{source.get('data', '')}"
+                )
+            },
+        }
     if source.get("type") == "url":
         return {"type": "image_url", "image_url": {"url": source.get("url", "")}}
     return None
@@ -187,6 +240,7 @@ def _permission_error_text(text: str) -> bool:
 
 
 def request_has_permission_denied_tool_result(messages: list) -> bool:
+    """Detect user tool results that indicate a permission/sandbox failure."""
     for msg in messages or []:
         if not isinstance(msg, dict) or msg.get("role") != "user":
             continue
@@ -201,7 +255,8 @@ def request_has_permission_denied_tool_result(messages: list) -> bool:
     return False
 
 
-def anthropic_messages_to_openai(messages: list):
+def anthropic_messages_to_openai(messages: list):  # pylint: disable=too-many-branches,too-many-statements
+    """Translate Anthropic chat messages into OpenAI chat message entries."""
     out = []
     for msg in messages or []:
         role = msg.get("role", "user")
@@ -220,7 +275,13 @@ def anthropic_messages_to_openai(messages: list):
                     continue
                 if block.get("type") == "tool_result":
                     tr = _tool_result_content_to_text(block)
-                    out.append({"role": "tool", "tool_call_id": block.get("tool_use_id", "tool_call_missing_id"), "content": tr})
+                    out.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": block.get("tool_use_id", "tool_call_missing_id"),
+                            "content": tr,
+                        }
+                    )
                 elif block.get("type") == "text":
                     text_parts.append(block.get("text", ""))
                 else:
@@ -263,7 +324,13 @@ def anthropic_messages_to_openai(messages: list):
                 raise _unsupported_block_error(role, btype)
 
         if tool_calls:
-            out.append({"role": role, "content": "\n".join(x for x in text_parts if x), "tool_calls": tool_calls})
+            out.append(
+                {
+                    "role": role,
+                    "content": "\n".join(x for x in text_parts if x),
+                    "tool_calls": tool_calls,
+                }
+            )
             continue
         if multimodal_parts and any(p.get("type") == "image_url" for p in multimodal_parts):
             out.append({"role": role, "content": multimodal_parts})
@@ -273,6 +340,7 @@ def anthropic_messages_to_openai(messages: list):
 
 
 def anthropic_tools_to_openai(tools):
+    """Translate Anthropic tool definitions into OpenAI function tools."""
     mapped = []
     for tool in tools or []:
         if not isinstance(tool, dict) or not tool.get("name"):
@@ -290,8 +358,44 @@ def anthropic_tools_to_openai(tools):
     return mapped
 
 
+def _normalized_choice_token(value) -> str:
+    if not isinstance(value, str):
+        return ""
+    return value.strip().lower()
+
+
+def _map_tool_choice_to_openai(tool_choice):
+    """Map Anthropic tool_choice variants into OpenAI-compatible values."""
+    if isinstance(tool_choice, str):
+        ttype = _normalized_choice_token(tool_choice)
+        if ttype in ("any", "required"):
+            return "required"
+        if ttype in ("auto", "none"):
+            return ttype
+        return None
+
+    if not isinstance(tool_choice, dict):
+        return None
+
+    ttype = _normalized_choice_token(tool_choice.get("type"))
+    if ttype in ("any", "required"):
+        # Anthropic `any` means "must use one of the provided tools".
+        # OpenAI-compatible upstreams express the same requirement as `required`.
+        return "required"
+    if ttype == "auto":
+        return "auto"
+    if ttype == "tool" and tool_choice.get("name"):
+        return {"type": "function", "function": {"name": tool_choice["name"]}}
+    if ttype == "none":
+        return "none"
+    return None
+
+
 def anthropic_to_openai(body: dict, options: TranslationOptions) -> dict:
-    messages = anthropic_system_to_openai_messages(body.get("system")) + anthropic_messages_to_openai(body.get("messages", []))
+    """Translate an Anthropic `/v1/messages` request into OpenAI chat payload."""
+    messages = anthropic_system_to_openai_messages(body.get("system")) + anthropic_messages_to_openai(
+        body.get("messages", [])
+    )
     if body.get("tools") and options.inject_tool_discipline:
         injected = [_tool_discipline_system_message()]
         tool_names = _tool_names(body.get("tools"))
@@ -305,25 +409,23 @@ def anthropic_to_openai(body: dict, options: TranslationOptions) -> dict:
             payload[k] = body[k]
     if "stop_sequences" in body:
         payload["stop"] = body["stop_sequences"]
+    if isinstance(body.get("disable_parallel_tool_use"), bool):
+        # Anthropic uses a negative flag; OpenAI-style APIs typically use the positive form.
+        payload["parallel_tool_calls"] = not body["disable_parallel_tool_use"]
     if body.get("tools"):
         tools = anthropic_tools_to_openai(body.get("tools"))
         if tools:
             payload["tools"] = tools
-            tc = body.get("tool_choice")
-            if isinstance(tc, dict):
-                ttype = tc.get("type")
-                if ttype == "any":
-                    payload["tool_choice"] = "auto"
-                elif ttype == "tool" and tc.get("name"):
-                    payload["tool_choice"] = {"type": "function", "function": {"name": tc["name"]}}
-                elif ttype == "none":
-                    payload["tool_choice"] = "none"
+            mapped_tool_choice = _map_tool_choice_to_openai(body.get("tool_choice"))
+            if mapped_tool_choice is not None:
+                payload["tool_choice"] = mapped_tool_choice
             if options.force_tool_choice in ("auto", "required", "none"):
                 payload["tool_choice"] = options.force_tool_choice
     return payload
 
 
 def _openai_finish_to_anthropic_stop(finish_reason):
+    """Map OpenAI finish reasons to Anthropic stop reasons."""
     if finish_reason == "length":
         return "max_tokens"
     if finish_reason == "tool_calls":
@@ -332,6 +434,7 @@ def _openai_finish_to_anthropic_stop(finish_reason):
 
 
 def openai_to_anthropic(openai_resp: dict, requested_model: str) -> dict:
+    """Translate a non-stream OpenAI chat completion response to Anthropic format."""
     choice = (openai_resp.get("choices") or [{}])[0]
     message = choice.get("message") or {}
     # Never surface provider reasoning traces as visible assistant text.
@@ -349,7 +452,14 @@ def openai_to_anthropic(openai_resp: dict, requested_model: str) -> dict:
                 args = {"raw": args}
         if not isinstance(args, dict):
             args = {}
-        blocks.append({"type": "tool_use", "id": tc.get("id") or f"toolu_{uuid.uuid4().hex[:12]}", "name": fn.get("name", "tool"), "input": args})
+        blocks.append(
+            {
+                "type": "tool_use",
+                "id": tc.get("id") or f"toolu_{uuid.uuid4().hex[:12]}",
+                "name": fn.get("name", "tool"),
+                "input": args,
+            }
+        )
 
     usage = openai_resp.get("usage") or {}
     return {
@@ -360,11 +470,15 @@ def openai_to_anthropic(openai_resp: dict, requested_model: str) -> dict:
         "content": blocks or [{"type": "text", "text": ""}],
         "stop_reason": _openai_finish_to_anthropic_stop(choice.get("finish_reason")),
         "stop_sequence": None,
-        "usage": {"input_tokens": usage.get("prompt_tokens", 0), "output_tokens": usage.get("completion_tokens", 0)},
+        "usage": {
+            "input_tokens": usage.get("prompt_tokens", 0),
+            "output_tokens": usage.get("completion_tokens", 0),
+        },
     }
 
 
 def anthropic_stream_events_from_response(anthropic_resp: dict):
+    """Yield Anthropic SSE events from a translated non-stream response payload."""
     usage = anthropic_resp.get("usage", {})
     msg = dict(anthropic_resp)
     msg["content"] = []
@@ -373,32 +487,93 @@ def anthropic_stream_events_from_response(anthropic_resp: dict):
     yield ("message_start", {"type": "message_start", "message": msg})
     for idx, block in enumerate(anthropic_resp.get("content", [])):
         if block.get("type") == "text":
-            yield ("content_block_start", {"type": "content_block_start", "index": idx, "content_block": {"type": "text", "text": ""}})
+            yield (
+                "content_block_start",
+                {
+                    "type": "content_block_start",
+                    "index": idx,
+                    "content_block": {"type": "text", "text": ""},
+                },
+            )
             txt = block.get("text", "")
             if txt:
-                yield ("content_block_delta", {"type": "content_block_delta", "index": idx, "delta": {"type": "text_delta", "text": txt}})
+                yield (
+                    "content_block_delta",
+                    {
+                        "type": "content_block_delta",
+                        "index": idx,
+                        "delta": {"type": "text_delta", "text": txt},
+                    },
+                )
             yield ("content_block_stop", {"type": "content_block_stop", "index": idx})
         elif block.get("type") == "tool_use":
-            yield ("content_block_start", {"type": "content_block_start", "index": idx, "content_block": {"type": "tool_use", "id": block.get("id"), "name": block.get("name"), "input": {}}})
-            yield ("content_block_delta", {"type": "content_block_delta", "index": idx, "delta": {"type": "input_json_delta", "partial_json": json.dumps(block.get('input', {}), ensure_ascii=False)}})
+            yield (
+                "content_block_start",
+                {
+                    "type": "content_block_start",
+                    "index": idx,
+                    "content_block": {
+                        "type": "tool_use",
+                        "id": block.get("id"),
+                        "name": block.get("name"),
+                        "input": {},
+                    },
+                },
+            )
+            yield (
+                "content_block_delta",
+                {
+                    "type": "content_block_delta",
+                    "index": idx,
+                    "delta": {
+                        "type": "input_json_delta",
+                        "partial_json": json.dumps(block.get("input", {}), ensure_ascii=False),
+                    },
+                },
+            )
             yield ("content_block_stop", {"type": "content_block_stop", "index": idx})
-    yield ("message_delta", {"type": "message_delta", "delta": {"stop_reason": anthropic_resp.get("stop_reason"), "stop_sequence": anthropic_resp.get("stop_sequence")}, "usage": {"output_tokens": usage.get("output_tokens", 0)}})
+    yield (
+        "message_delta",
+        {
+            "type": "message_delta",
+            "delta": {
+                "stop_reason": anthropic_resp.get("stop_reason"),
+                "stop_sequence": anthropic_resp.get("stop_sequence"),
+            },
+            "usage": {"output_tokens": usage.get("output_tokens", 0)},
+        },
+    )
     yield ("message_stop", {"type": "message_stop"})
 
 
 def looks_like_tool_hallucination(text: str) -> bool:
+    """Heuristic detector for tool-use hallucination/apology responses."""
     if not text:
         return False
     t = text.lower()
-    return any(x in t for x in [
-        "vou usar a ferramenta", "simulando", "não tenho acesso direto", "não posso executar comandos",
-        "não tenho acesso em tempo real", "webfetch", "você precisará me fornecer",
-        "permission denied", "access denied", "sandbox",
-        "askuserquestion", "request_user_input", "\"questions\":", "multiselect"
-    ])
+    return any(
+        x in t
+        for x in [
+            "vou usar a ferramenta",
+            "simulando",
+            "não tenho acesso direto",
+            "não posso executar comandos",
+            "não tenho acesso em tempo real",
+            "webfetch",
+            "você precisará me fornecer",
+            "permission denied",
+            "access denied",
+            "sandbox",
+            "askuserquestion",
+            "request_user_input",
+            "\"questions\":",
+            "multiselect",
+        ]
+    )
 
 
 def openai_message_summary(openai_resp: dict) -> dict:
+    """Extract a compact summary of an OpenAI response for logging/heuristics."""
     choice = (openai_resp.get("choices") or [{}])[0]
     msg = choice.get("message") or {}
     tool_calls = msg.get("tool_calls") or []

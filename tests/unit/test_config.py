@@ -4,7 +4,11 @@ import os
 
 import pytest
 
-from anthropic_serpro_llm_proxy.config import ProxyConfig, _normalize_upstream_base_url, load_dotenv_if_present
+from anthropic_serpro_llm_proxy.config import (
+    ProxyConfig,
+    _normalize_upstream_base_url,
+    load_dotenv_if_present,
+)
 
 
 def test_load_dotenv_and_serpro_aliases(tmp_path, monkeypatch):
@@ -76,3 +80,47 @@ def test_proxy_config_normalizes_upstream_base_when_instantiated_directly():
     )
     assert cfg.upstream_base == "https://example.local/gateway"
     assert cfg.upstream_auth_url == "https://example.local/oauth2/token"
+
+
+def test_proxy_config_normalizes_tokenizer_mode_alias_and_invalid_value():
+    cfg_alias = ProxyConfig(
+        upstream_base="https://example.local/gateway",
+        upstream_key="",
+        upstream_auth_url="https://example.local/oauth2/token",
+        upstream_client_id="cid",
+        upstream_client_secret="secret",
+        upstream_oauth_refresh_skew_secs=30,
+        host="127.0.0.1",
+        port=8787,
+        debug=False,
+        local_api_key=None,
+        log_json=True,
+        upstream_timeout_secs=180,
+        tokenizer_mode="model_aware",
+        trace_tools=False,
+        force_tool_choice="",
+        retry_tool_hallucination=False,
+        inject_tool_discipline=True,
+    )
+    assert cfg_alias.tokenizer_mode == "model-aware"
+
+    cfg_invalid = ProxyConfig(
+        upstream_base="https://example.local/gateway",
+        upstream_key="",
+        upstream_auth_url="https://example.local/oauth2/token",
+        upstream_client_id="cid",
+        upstream_client_secret="secret",
+        upstream_oauth_refresh_skew_secs=30,
+        host="127.0.0.1",
+        port=8787,
+        debug=False,
+        local_api_key=None,
+        log_json=True,
+        upstream_timeout_secs=180,
+        tokenizer_mode="unsupported-mode",
+        trace_tools=False,
+        force_tool_choice="",
+        retry_tool_hallucination=False,
+        inject_tool_discipline=True,
+    )
+    assert cfg_invalid.tokenizer_mode == "model-aware"

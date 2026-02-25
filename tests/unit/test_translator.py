@@ -7,6 +7,7 @@ from anthropic_serpro_llm_proxy.translator import (
     TranslationOptions,
     anthropic_stream_events_from_response,
     anthropic_to_openai,
+    estimate_input_tokens,
     looks_like_tool_hallucination,
     openai_message_summary,
     openai_to_anthropic,
@@ -68,6 +69,90 @@ def test_anthropic_to_openai_injects_plan_mode_followup_discipline_when_request_
     contents = [str(m.get("content", "")) for m in system_messages]
     assert any("Emit tool calls when needed" in c for c in contents)
     assert any("request_user_input" in c and "plan mode" in c.lower() for c in contents)
+
+
+def test_anthropic_to_openai_maps_tool_choice_any_to_required():
+    body = {
+        "model": "gpt-oss-120b",
+        "messages": [{"role": "user", "content": "Use alguma ferramenta"}],
+        "tools": [
+            {
+                "name": "Bash",
+                "description": "Run command",
+                "input_schema": {"type": "object", "properties": {"cmd": {"type": "string"}}},
+            }
+        ],
+        "tool_choice": {"type": "any"},
+    }
+    payload = anthropic_to_openai(body, TranslationOptions())
+    assert payload["tool_choice"] == "required"
+
+
+@pytest.mark.parametrize(
+    ("tool_choice", "expected"),
+    [
+        ("any", "required"),
+        ("required", "required"),
+        ("auto", "auto"),
+        ("none", "none"),
+        ({"type": "required"}, "required"),
+        ({"type": "AUTO"}, "auto"),
+        ({"type": "NONE"}, "none"),
+    ],
+)
+def test_anthropic_to_openai_normalizes_tool_choice_variants(tool_choice, expected):
+    body = {
+        "model": "gpt-oss-120b",
+        "messages": [{"role": "user", "content": "Use ferramenta se preciso"}],
+        "tools": [
+            {
+                "name": "Read",
+                "description": "Read",
+                "input_schema": {"type": "object", "properties": {"path": {"type": "string"}}},
+            }
+        ],
+        "tool_choice": tool_choice,
+    }
+    payload = anthropic_to_openai(body, TranslationOptions())
+    assert payload["tool_choice"] == expected
+
+
+def test_anthropic_to_openai_maps_disable_parallel_tool_use_to_parallel_tool_calls():
+    body = {
+        "model": "gpt-oss-120b",
+        "messages": [{"role": "user", "content": "Use ferramentas em sequência"}],
+        "disable_parallel_tool_use": True,
+        "tools": [
+            {
+                "name": "Bash",
+                "description": "Run command",
+                "input_schema": {"type": "object", "properties": {"cmd": {"type": "string"}}},
+            }
+        ],
+    }
+    payload = anthropic_to_openai(body, TranslationOptions())
+    assert payload["parallel_tool_calls"] is False
+
+
+def test_estimate_input_tokens_model_aware_varies_by_model_family():
+    messages = [
+        {
+            "role": "user",
+            "content": "Texto relativamente longo para comparar estimativas de token entre modelos.",
+        }
+    ]
+    gpt_oss = estimate_input_tokens(messages, None, model="gpt-oss-120b", tokenizer_mode="model-aware")
+    mistral = estimate_input_tokens(messages, None, model="mistral-small-3.2-24b-instruct", tokenizer_mode="model-aware")
+    assert gpt_oss > 0
+    assert mistral > 0
+    assert gpt_oss != mistral
+
+
+def test_estimate_input_tokens_heuristic_mode_ignores_model_family():
+    messages = [{"role": "user", "content": "Mesmo texto para ambas estimativas."}]
+    a = estimate_input_tokens(messages, None, model="gpt-oss-120b", tokenizer_mode="heuristic")
+    b = estimate_input_tokens(messages, None, model="mistral-small-3.2-24b-instruct", tokenizer_mode="heuristic")
+    assert a == b
 
 
 def test_openai_to_anthropic_and_stream_events_include_tool_use():

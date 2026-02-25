@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+"""Command-line interface for the Anthropic SERPRO LLM proxy."""
+
 from __future__ import annotations
 
 import traceback
@@ -9,6 +11,7 @@ from .server import run_server
 
 
 def main():
+    """Start the proxy CLI entrypoint."""
     load_dotenv_if_present()
     defaults = ProxyConfig.from_env()
     parser = build_arg_parser(defaults)

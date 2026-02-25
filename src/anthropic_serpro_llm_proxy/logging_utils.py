@@ -1,3 +1,5 @@
+"""Logging utilities for the Anthropic SERPRO LLM proxy."""
+
 from __future__ import annotations
 
 import json
@@ -8,10 +10,13 @@ from dataclasses import dataclass
 
 @dataclass
 class Logger:
+    """Tiny logger with optional JSON output."""
+
     debug_enabled: bool
     json_output: bool
 
     def log(self, level: str, message: str, **fields):
+        """Emit a log line unless debug logging is disabled."""
         if not self.debug_enabled and level == "debug":
             return
         if self.json_output:

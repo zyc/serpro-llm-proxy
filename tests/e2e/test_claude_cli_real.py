@@ -1,3 +1,5 @@
+"""Opt-in end-to-end tests that exercise Claude CLI through the local proxy."""
+
 from __future__ import annotations
 
 import os
@@ -5,16 +7,16 @@ import secrets
 import shutil
 import subprocess
 import threading
-from contextlib import contextmanager
-from http.server import ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
 
 from anthropic_serpro_llm_proxy.config import ProxyConfig, load_dotenv_if_present
 from anthropic_serpro_llm_proxy.logging_utils import Logger
-from anthropic_serpro_llm_proxy.server import make_handler
-from tests.conftest import find_free_port, running_http_server
+from tests.conftest import find_free_port, running_real_proxy
+
+# pylint: disable=missing-class-docstring,missing-function-docstring,too-few-public-methods
+# pylint: disable=too-many-arguments,too-many-locals,broad-exception-caught
 
 TEST_ENV_FILE = "tests/env/.env.test.e2e"
 
@@ -48,22 +50,6 @@ def _load_real_cli_env() -> ProxyConfig:
     if not cfg.upstream_base or not cfg.has_upstream_auth():
         pytest.fail("missing SERPRO_LLM_* credentials for claude_cli e2e")
     return cfg
-
-
-@contextmanager
-def _running_real_proxy(cfg: ProxyConfig, *, logger: Logger | RecordingLogger | None = None, trace_tools: bool | None = None):
-    cfg = ProxyConfig(
-        **{
-            **cfg.__dict__,
-            "host": "127.0.0.1",
-            "port": find_free_port(),
-            **({"trace_tools": trace_tools} if trace_tools is not None else {}),
-        }
-    )
-    proxy_logger = logger or Logger(debug_enabled=False, json_output=False)
-    server = ThreadingHTTPServer((cfg.host, cfg.port), make_handler(cfg, proxy_logger))
-    with running_http_server(server):
-        yield f"http://{cfg.host}:{cfg.port}"
 
 
 def _run_claude(
@@ -101,6 +87,7 @@ def _run_claude(
         cmd,
         cwd=str(repo_root),
         env=env,
+        check=False,
         capture_output=True,
         text=True,
         timeout=timeout,
@@ -115,7 +102,14 @@ def _run_claude(
 @pytest.mark.real_upstream
 @pytest.mark.parametrize(
     "model",
-    [m.strip() for m in os.environ.get("PROXY_TEST_REAL_MODELS", "gpt-oss-120b,mistral-small-3.2-24b-instruct").split(",") if m.strip()],
+    [
+        m.strip()
+        for m in os.environ.get(
+            "PROXY_TEST_REAL_MODELS",
+            "gpt-oss-120b,mistral-small-3.2-24b-instruct",
+        ).split(",")
+        if m.strip()
+    ],
 )
 def test_claude_cli_read_and_bash_smoke(model):
     cfg = _load_real_cli_env()
@@ -124,12 +118,15 @@ def test_claude_cli_read_and_bash_smoke(model):
     probe_file = repo_root / ".tmp_claude_cli_read_probe.txt"
     probe_file.write_text(token + "\n", encoding="utf-8")
     try:
-        with _running_real_proxy(cfg) as proxy_url:
+        with running_real_proxy(cfg) as proxy_url:
             read_out = _run_claude(
                 repo_root,
                 proxy_url,
                 model,
-                "Use a tool Read para ler o arquivo .tmp_claude_cli_read_probe.txt e responda apenas com o conteúdo exato do arquivo.",
+                (
+                    "Use a tool Read para ler o arquivo .tmp_claude_cli_read_probe.txt "
+                    "e responda apenas com o conteúdo exato do arquivo."
+                ),
                 tools="Read",
             )
             assert token in read_out
@@ -138,7 +135,10 @@ def test_claude_cli_read_and_bash_smoke(model):
                 repo_root,
                 proxy_url,
                 model,
-                "Use a tool Bash para executar o comando `printf CLAUDE_BASH_OK` e responda apenas CLAUDE_BASH_OK.",
+                (
+                    "Use a tool Bash para executar o comando `printf CLAUDE_BASH_OK` "
+                    "e responda apenas CLAUDE_BASH_OK."
+                ),
                 tools="Bash",
             )
             assert "CLAUDE_BASH_OK" in bash_out
@@ -151,17 +151,27 @@ def test_claude_cli_read_and_bash_smoke(model):
 @pytest.mark.real_upstream
 @pytest.mark.parametrize(
     "model",
-    [m.strip() for m in os.environ.get("PROXY_TEST_REAL_MODELS", "gpt-oss-120b,mistral-small-3.2-24b-instruct").split(",") if m.strip()],
+    [
+        m.strip()
+        for m in os.environ.get(
+            "PROXY_TEST_REAL_MODELS",
+            "gpt-oss-120b,mistral-small-3.2-24b-instruct",
+        ).split(",")
+        if m.strip()
+    ],
 )
 def test_claude_cli_plan_mode_smoke(model):
     cfg = _load_real_cli_env()
     repo_root = Path(__file__).resolve().parents[2]
-    with _running_real_proxy(cfg) as proxy_url:
+    with running_real_proxy(cfg) as proxy_url:
         out = _run_claude(
             repo_root,
             proxy_url,
             model,
-            "Você está em modo de plano. Forneça um plano curto de 2 passos para validar a configuração OAuth2 deste proxy sem executar ferramentas.",
+            (
+                "Você está em modo de plano. Forneça um plano curto de 2 passos "
+                "para validar a configuração OAuth2 deste proxy sem executar ferramentas."
+            ),
             tools="Read,Bash",
             permission_mode="plan",
         )
@@ -214,7 +224,7 @@ exit 1
 """
     script_path.write_text(script, encoding="utf-8")
     try:
-        with _running_real_proxy(cfg) as proxy_url:
+        with running_real_proxy(cfg) as proxy_url:
             out = _run_claude(
                 repo_root,
                 proxy_url,
@@ -299,7 +309,7 @@ exit 1
     check_script_path.write_text(check_script, encoding="utf-8")
     recording_logger = RecordingLogger(debug_enabled=False, json_output=False)
     try:
-        with _running_real_proxy(cfg, logger=recording_logger, trace_tools=True) as proxy_url:
+        with running_real_proxy(cfg, logger=recording_logger, trace_tools=True) as proxy_url:
             out = _run_claude(
                 repo_root,
                 proxy_url,
@@ -405,7 +415,7 @@ exit 1
     check_script_path.write_text(check_script, encoding="utf-8")
     recording_logger = RecordingLogger(debug_enabled=False, json_output=False)
     try:
-        with _running_real_proxy(cfg, logger=recording_logger, trace_tools=True) as proxy_url:
+        with running_real_proxy(cfg, logger=recording_logger, trace_tools=True) as proxy_url:
             out = _run_claude(
                 repo_root,
                 proxy_url,

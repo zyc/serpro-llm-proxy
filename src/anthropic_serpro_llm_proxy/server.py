@@ -1,9 +1,12 @@
+"""HTTP proxy server that translates Anthropic-compatible requests to SERPRO/OpenAI upstream."""
+
 from __future__ import annotations
 
 import errno
 import json
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urlsplit
 from urllib.request import Request, urlopen
@@ -42,7 +45,10 @@ def _is_client_disconnect_error(exc: BaseException) -> bool:
 def _send_common_headers(handler: BaseHTTPRequestHandler, content_type: str):
     handler.send_header("Content-Type", content_type)
     handler.send_header("Access-Control-Allow-Origin", "*")
-    handler.send_header("Access-Control-Allow-Headers", "content-type,x-api-key,authorization,anthropic-version,anthropic-beta")
+    handler.send_header(
+        "Access-Control-Allow-Headers",
+        "content-type,x-api-key,authorization,anthropic-version,anthropic-beta",
+    )
     handler.send_header("Access-Control-Allow-Methods", "GET,POST,OPTIONS")
 
 
@@ -86,7 +92,7 @@ def _extract_local_auth(handler: BaseHTTPRequestHandler) -> str:
     return handler.headers.get("x-api-key", "")
 
 
-def _request_upstream_json(
+def _request_upstream_json(  # pylint: disable=too-many-arguments
     cfg: ProxyConfig,
     auth: UpstreamAuthProvider,
     *,
@@ -120,7 +126,13 @@ def _request_upstream_json(
         return _send_with_token(auth.get_bearer_token())
 
 
-def _call_upstream(cfg: ProxyConfig, auth: UpstreamAuthProvider, payload_obj: dict, logger: Logger, req_id: str) -> dict:
+def _call_upstream(
+    cfg: ProxyConfig,
+    auth: UpstreamAuthProvider,
+    payload_obj: dict,
+    logger: Logger,
+    req_id: str,
+) -> dict:
     return _request_upstream_json(
         cfg,
         auth,
@@ -136,9 +148,8 @@ def _call_upstream_models(cfg: ProxyConfig, auth: UpstreamAuthProvider, logger: 
     return _request_upstream_json(cfg, auth, path="/v1/models", method="GET", logger=logger)
 
 
-from typing import Any
-
-def make_handler(cfg: ProxyConfig, logger: Any):
+def make_handler(cfg: ProxyConfig, logger: Any):  # pylint: disable=too-many-statements
+    """Build the request handler class bound to the given runtime config."""
     translation_opts = TranslationOptions(
         inject_tool_discipline=cfg.inject_tool_discipline,
         force_tool_choice=cfg.force_tool_choice,
@@ -146,13 +157,26 @@ def make_handler(cfg: ProxyConfig, logger: Any):
     upstream_auth = UpstreamAuthProvider(cfg, logger)
 
     class Handler(BaseHTTPRequestHandler):
+        # BaseHTTPRequestHandler requires `do_GET`/`do_POST` naming and mutates connection state.
+        # pylint: disable=invalid-name,attribute-defined-outside-init
+        """Anthropic-compatible HTTP handler backed by the SERPRO/OpenAI upstream."""
+
         server_version = "SERPROAnthropicProxy/0.3"
 
         def _route_key(self):
             parts = urlsplit(self.path)
             return parts.path.rstrip("/") or "/", parse_qs(parts.query)
 
-        def _write_json_response(self, status: int, payload: dict, *, method: str, phase: str, req_id: str | None = None, path: str | None = None):
+        def _write_json_response(  # pylint: disable=too-many-arguments
+            self,
+            status: int,
+            payload: dict,
+            *,
+            method: str,
+            phase: str,
+            req_id: str | None = None,
+            path: str | None = None,
+        ):
             if _write_json(self, status, payload) is False:
                 logger.log(
                     "info",
@@ -166,6 +190,7 @@ def make_handler(cfg: ProxyConfig, logger: Any):
                 self.close_connection = True
 
         def do_OPTIONS(self):
+            """Handle CORS preflight requests."""
             try:
                 self.send_response(204)
                 _send_common_headers(self, "application/json")
@@ -186,6 +211,7 @@ def make_handler(cfg: ProxyConfig, logger: Any):
                 raise
 
         def do_GET(self):
+            """Handle health and models endpoints."""
             path, _ = self._route_key()
             if path in ("/", "/health"):
                 return self._write_json_response(
@@ -218,7 +244,7 @@ def make_handler(cfg: ProxyConfig, logger: Any):
                         phase="models_response",
                         path=path,
                     )
-                except Exception as exc:
+                except Exception as exc:  # pylint: disable=broad-exception-caught
                     return self._write_json_response(
                         502,
                         {"error": "upstream_models_failed", "detail": str(exc)},
@@ -228,12 +254,20 @@ def make_handler(cfg: ProxyConfig, logger: Any):
                     )
             return self._write_json_response(404, {"error": "not_found"}, method="GET", phase="not_found", path=path)
 
-        def do_POST(self):
+        def do_POST(self):  # pylint: disable=too-many-locals,too-many-branches,too-many-statements,too-many-return-statements
+            """Handle Anthropic-compatible POST endpoints."""
             req_id = uuid.uuid4().hex[:12]
             path, query = self._route_key()
 
             if path == "/api/event_logging/batch":
-                return self._write_json_response(200, {"ok": True}, method="POST", phase="event_logging_batch", req_id=req_id, path=path)
+                return self._write_json_response(
+                    200,
+                    {"ok": True},
+                    method="POST",
+                    phase="event_logging_batch",
+                    req_id=req_id,
+                    path=path,
+                )
 
             if cfg.local_api_key and _extract_local_auth(self) != cfg.local_api_key:
                 return self._write_json_response(
@@ -260,20 +294,39 @@ def make_handler(cfg: ProxyConfig, logger: Any):
             if path == "/v1/messages/count_tokens":
                 return self._write_json_response(
                     200,
-                    {"input_tokens": estimate_input_tokens(body.get("messages", []), body.get("system"))},
+                    {
+                        "input_tokens": estimate_input_tokens(
+                            body.get("messages", []),
+                            body.get("system"),
+                            model=body.get("model"),
+                            tokenizer_mode=cfg.tokenizer_mode,
+                        )
+                    },
                     method="POST",
                     phase="count_tokens_response",
                     req_id=req_id,
                     path=path,
                 )
             if path != "/v1/messages":
-                return self._write_json_response(404, {"error": "not_found"}, method="POST", phase="not_found", req_id=req_id, path=path)
+                return self._write_json_response(
+                    404,
+                    {"error": "not_found"},
+                    method="POST",
+                    phase="not_found",
+                    req_id=req_id,
+                    path=path,
+                )
             if not cfg.upstream_base or not upstream_auth.is_configured():
+                missing_cfg_detail = (
+                    "missing upstream config (set SERPRO_LLM_BASE_URL and OAuth2 vars "
+                    "SERPRO_LLM_AUTH_URL/SERPRO_LLM_CLIENT_ID/SERPRO_LLM_CLIENT_SECRET, "
+                    "or static token SERPRO_LLM_ACCESS_TOKEN)"
+                )
                 return self._write_json_response(
                     500,
                     anthropic_error(
                         "api_error",
-                        "missing upstream config (set SERPRO_LLM_BASE_URL and OAuth2 vars SERPRO_LLM_AUTH_URL/SERPRO_LLM_CLIENT_ID/SERPRO_LLM_CLIENT_SECRET, or static token SERPRO_LLM_ACCESS_TOKEN)",
+                        missing_cfg_detail,
                     ),
                     method="POST",
                     phase="missing_upstream_config",
@@ -319,6 +372,20 @@ def make_handler(cfg: ProxyConfig, logger: Any):
                     req_id=req_id,
                     tool_names=[t.get("name") for t in (body.get("tools") or []) if isinstance(t, dict)],
                     anthropic_tool_choice=body.get("tool_choice"),
+                    anthropic_disable_parallel_tool_use=body.get("disable_parallel_tool_use"),
+                    upstream_tool_choice=upstream_payload.get("tool_choice"),
+                    upstream_parallel_tool_calls=upstream_payload.get("parallel_tool_calls"),
+                    forced_tool_choice=cfg.force_tool_choice or None,
+                )
+            elif cfg.debug and body.get("tools"):
+                logger.log(
+                    "debug",
+                    "tool_translation",
+                    req_id=req_id,
+                    anthropic_tool_choice=body.get("tool_choice"),
+                    anthropic_disable_parallel_tool_use=body.get("disable_parallel_tool_use"),
+                    upstream_tool_choice=upstream_payload.get("tool_choice"),
+                    upstream_parallel_tool_calls=upstream_payload.get("parallel_tool_calls"),
                     forced_tool_choice=cfg.force_tool_choice or None,
                 )
             if cfg.debug:
@@ -344,7 +411,10 @@ def make_handler(cfg: ProxyConfig, logger: Any):
                         "If the task still requires a tool, issue another appropriate tool call "
                         "with an adjusted command/parameters instead of stopping with an apology."
                         if permission_denied_context
-                        else "Use an available tool now when relevant. Do not simulate execution or claim lack of access."
+                        else (
+                            "Use an available tool now when relevant. "
+                            "Do not simulate execution or claim lack of access."
+                        )
                     )
                     retry_payload["messages"] = [
                         {"role": "system", "content": retry_instruction},
@@ -359,7 +429,12 @@ def make_handler(cfg: ProxyConfig, logger: Any):
                     )
                     upstream_json = _call_upstream(cfg, upstream_auth, retry_payload, logger, req_id)
                     if cfg.trace_tools:
-                        logger.log("info", "tools_in_response_retry", req_id=req_id, **openai_message_summary(upstream_json))
+                        logger.log(
+                            "info",
+                            "tools_in_response_retry",
+                            req_id=req_id,
+                            **openai_message_summary(upstream_json),
+                        )
             except HTTPError as exc:
                 detail = exc.read().decode("utf-8", errors="replace")
                 upstream_url = getattr(exc, "url", None)
@@ -393,7 +468,7 @@ def make_handler(cfg: ProxyConfig, logger: Any):
                     req_id=req_id,
                     path=path,
                 )
-            except Exception as exc:
+            except Exception as exc:  # pylint: disable=broad-exception-caught
                 logger.log("error", "upstream_invalid_response", req_id=req_id, detail=str(exc))
                 return self._write_json_response(
                     502,
@@ -433,7 +508,7 @@ def make_handler(cfg: ProxyConfig, logger: Any):
                             errno=getattr(exc, "errno", None),
                         )
                         self.close_connection = True
-                        return
+                        return None
                     raise
                 for event, payload in anthropic_stream_events_from_response(anthropic_resp):
                     if _write_sse(self, event, payload) is False:
@@ -447,9 +522,9 @@ def make_handler(cfg: ProxyConfig, logger: Any):
                             error_type="BrokenPipeOrConnectionReset",
                         )
                         self.close_connection = True
-                        return
+                        return None
                 self.close_connection = True
-                return
+                return None
 
             return self._write_json_response(
                 200,
@@ -460,7 +535,7 @@ def make_handler(cfg: ProxyConfig, logger: Any):
                 path=path,
             )
 
-        def log_message(self, format: str, *args):
+        def log_message(self, format: str, *args):  # pylint: disable=arguments-differ,redefined-builtin
             if cfg.debug:
                 super().log_message(format, *args)
 
@@ -468,12 +543,17 @@ def make_handler(cfg: ProxyConfig, logger: Any):
 
 
 def run_server(cfg: ProxyConfig, logger: Logger):
+    """Start the threaded HTTP server and serve until interrupted."""
     if cfg.has_upstream_oauth():
         auth_mode = "oauth2_client_credentials"
     elif cfg.has_static_upstream_token():
         auth_mode = "static_bearer"
     else:
         auth_mode = "none"
-    print(f"proxy listening on http://{cfg.host}:{cfg.port} -> {cfg.upstream_base or '<unset>'} (auth={auth_mode})", flush=True)
+    print(
+        f"proxy listening on http://{cfg.host}:{cfg.port} -> "
+        f"{cfg.upstream_base or '<unset>'} (auth={auth_mode})",
+        flush=True,
+    )
     server = ThreadingHTTPServer((cfg.host, cfg.port), make_handler(cfg, logger))
     server.serve_forever()

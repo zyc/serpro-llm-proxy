@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import errno
+from http.server import BaseHTTPRequestHandler
 from types import SimpleNamespace
+from typing import cast
 
 import pytest
 
@@ -45,15 +47,15 @@ def test_is_client_disconnect_error_recognizes_common_socket_errors():
 
 def test_write_json_returns_false_on_client_disconnect_during_end_headers():
     handler = _FakeHandler(end_headers_exc=BrokenPipeError(errno.EPIPE, "broken pipe"))
-    assert _write_json(handler, 200, {"ok": True}) is False
+    assert _write_json(cast(BaseHTTPRequestHandler, handler), 200, {"ok": True}) is False
 
 
 def test_write_sse_returns_false_on_client_disconnect_during_write():
     handler = _FakeHandler(wfile=_RaisingWriter(ConnectionResetError(errno.ECONNRESET, "reset")))
-    assert _write_sse(handler, "message_stop", {"type": "message_stop"}) is False
+    assert _write_sse(cast(BaseHTTPRequestHandler, handler), "message_stop", {"type": "message_stop"}) is False
 
 
 def test_write_json_reraises_unexpected_oserror():
     handler = _FakeHandler(end_headers_exc=OSError(errno.EINVAL, "invalid"))
     with pytest.raises(OSError):
-        _write_json(handler, 200, {"ok": True})
+        _write_json(cast(BaseHTTPRequestHandler, handler), 200, {"ok": True})

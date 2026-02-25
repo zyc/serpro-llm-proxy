@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import uuid
 from dataclasses import dataclass
 
@@ -136,17 +137,21 @@ def _tool_names(tools) -> set[str]:
 
 
 def _looks_like_plan_mode(system) -> bool:
-    text = _system_text(system).lower()
+    text = _system_text(system)
     if not text:
         return False
-    needles = (
-        "collaboration mode: plan",
-        "plan mode on",
-        "permission-mode plan",
-        "permission mode: plan",
-        "mode: plan",
+    mode_match = re.search(
+        r"(?im)^\s*(?:<[^>\n]+>\s*)?#*\s*collaboration mode\s*:\s*(default|plan)\b",
+        text,
     )
-    return any(n in text for n in needles)
+    if mode_match:
+        return mode_match.group(1).lower() == "plan"
+
+    # Fallback for prompts that expose only a permission-mode style marker.
+    return bool(
+        re.search(r"(?i)\bplan mode on\b", text)
+        or re.search(r"(?i)\bpermission(?:-| )mode\s*:?\s*plan\b", text)
+    )
 
 
 def _tool_discipline_system_message():
@@ -173,6 +178,18 @@ def _plan_mode_followup_system_message():
             "available, prefer using it at the end to ask a short keyboard-select question about next "
             "action (for example: implement now, refine scope, or stop). Avoid repeated prompts if the "
             "user already gave a clear next step."
+        ),
+    }
+
+
+def _request_user_input_tool_call_system_message():
+    """Remind the model to emit a real tool call instead of serializing pseudo-tool JSON."""
+    return {
+        "role": "system",
+        "content": (
+            "When using the `request_user_input` tool, emit a real tool call. "
+            "Do not print a JSON object with `questions`, `options`, or `multiSelect` in assistant text. "
+            "If you want the user to choose via keyboard, call `request_user_input` instead of simulating it."
         ),
     }
 
@@ -399,8 +416,10 @@ def anthropic_to_openai(body: dict, options: TranslationOptions) -> dict:
     if body.get("tools") and options.inject_tool_discipline:
         injected = [_tool_discipline_system_message()]
         tool_names = _tool_names(body.get("tools"))
-        if "request_user_input" in tool_names and _looks_like_plan_mode(body.get("system")):
-            injected.append(_plan_mode_followup_system_message())
+        if "request_user_input" in tool_names:
+            injected.append(_request_user_input_tool_call_system_message())
+            if _looks_like_plan_mode(body.get("system")):
+                injected.append(_plan_mode_followup_system_message())
         messages = injected + messages
 
     payload = {"model": body["model"], "messages": messages}

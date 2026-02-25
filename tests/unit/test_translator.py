@@ -289,6 +289,53 @@ def test_anthropic_to_openai_does_not_inject_plan_mode_followup_discipline_in_de
     assert plan_mode_msgs == []
 
 
+def test_anthropic_to_openai_injects_request_user_input_tool_call_reminder():
+    body = {
+        "model": "gpt-oss-120b",
+        "system": "# Collaboration Mode: Default",
+        "messages": [{"role": "user", "content": "Pergunte minha preferência"}],
+        "tools": [
+            {
+                "name": "request_user_input",
+                "description": "Ask user",
+                "input_schema": {"type": "object", "properties": {"questions": {"type": "array"}}},
+            }
+        ],
+    }
+    payload = anthropic_to_openai(body, TranslationOptions())
+    system_messages = [m for m in payload["messages"] if m.get("role") == "system"]
+    contents = [str(m.get("content", "")) for m in system_messages]
+    assert any("emit a real tool call" in c.lower() and "request_user_input" in c for c in contents)
+
+
+def test_anthropic_to_openai_does_not_misdetect_plan_mode_from_documentation_text():
+    body = {
+        "model": "gpt-oss-120b",
+        "system": (
+            "<collaboration_mode># Collaboration Mode: Default\n\n"
+            "Your active mode changes only when new developer instructions with a different "
+            "<collaboration_mode>...</collaboration_mode> change it; user requests do not.\n"
+            "Known mode names are Default and Plan.\n\n"
+            "## request_user_input availability\n"
+            "The request_user_input tool is unavailable in Default mode. If you call it while in "
+            "Default mode, it will return an error.\n"
+            "</collaboration_mode>"
+        ),
+        "messages": [{"role": "user", "content": "Faça uma análise."}],
+        "tools": [
+            {
+                "name": "request_user_input",
+                "description": "Ask user",
+                "input_schema": {"type": "object", "properties": {"questions": {"type": "array"}}},
+            }
+        ],
+    }
+    payload = anthropic_to_openai(body, TranslationOptions())
+    system_messages = [m for m in payload["messages"] if m.get("role") == "system"]
+    plan_mode_msgs = [m for m in system_messages if "keyboard-select question" in str(m.get("content", ""))]
+    assert plan_mode_msgs == []
+
+
 def test_anthropic_to_openai_maps_image_blocks():
     body = {
         "model": "mistral-small-3.2-24b-instruct",

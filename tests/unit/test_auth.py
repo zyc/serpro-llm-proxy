@@ -26,7 +26,7 @@ def _cfg(**overrides) -> ProxyConfig:
         inject_tool_discipline=True,
     )
     base.update(overrides)
-    return ProxyConfig(**base)
+    return ProxyConfig(**base)  # type: ignore[arg-type]
 
 
 def test_oauth_token_is_cached_and_force_refresh_reloads(monkeypatch):

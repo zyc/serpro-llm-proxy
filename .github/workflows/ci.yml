@@ -1,0 +1,85 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+      - master
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      run_real_upstream:
+        description: "Run real upstream e2e (requires SERPRO credentials/network)"
+        required: false
+        default: false
+        type: boolean
+      run_claude_cli:
+        description: "Run Claude CLI e2e (requires self-hosted runner + claude CLI + credentials)"
+        required: false
+        default: false
+        type: boolean
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install Poetry
+        run: pipx install poetry
+      - name: Install dependencies
+        run: poetry install --with dev
+      - name: Ruff
+        run: poetry run ruff check .
+      - name: Mypy
+        run: poetry run mypy
+      - name: Tests (default suite)
+        run: poetry run pytest -q
+
+  real-upstream-e2e:
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.run_real_upstream }}
+    runs-on: ubuntu-latest
+    env:
+      SERPRO_LLM_BASE_URL: ${{ secrets.SERPRO_LLM_BASE_URL }}
+      SERPRO_LLM_AUTH_URL: ${{ secrets.SERPRO_LLM_AUTH_URL }}
+      SERPRO_LLM_CLIENT_ID: ${{ secrets.SERPRO_LLM_CLIENT_ID }}
+      SERPRO_LLM_CLIENT_SECRET: ${{ secrets.SERPRO_LLM_CLIENT_SECRET }}
+      PROXY_TEST_REAL_UPSTREAM: "1"
+      PROXY_TEST_SOURCE_ENV_FILE: ""
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install Poetry
+        run: pipx install poetry
+      - name: Install dependencies
+        run: poetry install --with dev
+      - name: Real upstream e2e
+        run: poetry run pytest tests/e2e/test_proxy_real_upstream.py -q -m real_upstream
+
+  claude-cli-e2e:
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.run_claude_cli }}
+    runs-on: self-hosted
+    env:
+      SERPRO_LLM_BASE_URL: ${{ secrets.SERPRO_LLM_BASE_URL }}
+      SERPRO_LLM_AUTH_URL: ${{ secrets.SERPRO_LLM_AUTH_URL }}
+      SERPRO_LLM_CLIENT_ID: ${{ secrets.SERPRO_LLM_CLIENT_ID }}
+      SERPRO_LLM_CLIENT_SECRET: ${{ secrets.SERPRO_LLM_CLIENT_SECRET }}
+      PROXY_TEST_CLAUDE_CLI: "1"
+      PROXY_TEST_SOURCE_ENV_FILE: ""
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install Poetry
+        run: pipx install poetry
+      - name: Install dependencies
+        run: poetry install --with dev
+      - name: Validate Claude CLI availability
+        run: claude --version
+      - name: Claude CLI e2e
+        run: poetry run pytest tests/e2e/test_claude_cli_real.py -q -m claude_cli

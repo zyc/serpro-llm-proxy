@@ -8,6 +8,11 @@ Use este checklist antes de alterar tradução, autenticação, ou comportamento
 - `.env` é carregado automaticamente
 - `GET /health` expõe `upstream_auth_mode`
 
+## Qualidade Estática
+
+- `poetry run ruff check .` passa
+- `poetry run mypy` passa
+
 ## OAuth2 / Auth
 
 - token é obtido via `SERPRO_LLM_AUTH_URL` (client credentials)
@@ -15,6 +20,7 @@ Use este checklist antes de alterar tradução, autenticação, ou comportamento
 - token é renovado antes do vencimento (`PROXY_OAUTH_REFRESH_SKEW_SECS`)
 - `401` do upstream dispara refresh + retry (uma vez)
 - fallback com `SERPRO_LLM_ACCESS_TOKEN` continua funcional
+- refresh sob concorrência não gera tempestade de token (cobertura e2e fake)
 
 ## Tradução Anthropic/OpenAI
 
@@ -40,6 +46,8 @@ Use este checklist antes de alterar tradução, autenticação, ou comportamento
 - `ANTHROPIC_AUTH_TOKEN` dummy funciona (cliente aceita)
 - tool-calling básico (ex.: `Read`) funciona com `gpt-oss-120b`
 - tool-calling básico (ex.: `Read`) funciona com `mistral-small-3.2-24b-instruct`
+- tool `Bash` smoke via `claude -p` funciona (suíte `claude_cli`, opcional)
+- `claude --permission-mode plan -p` funciona via proxy (suíte `claude_cli`, opcional)
 
 ## Modelos / Upstream
 
@@ -52,3 +60,9 @@ Use este checklist antes de alterar tradução, autenticação, ou comportamento
 - logs JSON continuam válidos com `PROXY_LOG_JSON=1`
 - modo texto continua utilizável com `--log-text`
 - `PROXY_TRACE_TOOLS=1` não quebra requests
+
+## Execução de Suítes
+
+- suíte padrão (`poetry run pytest`) não executa `real_upstream`/`claude_cli` e não deve retornar `skip`
+- `real_upstream` executa somente quando acionado explicitamente e com env habilitado
+- `claude_cli` executa somente quando acionado explicitamente e com env habilitado

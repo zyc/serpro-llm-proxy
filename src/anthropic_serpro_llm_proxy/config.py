@@ -38,6 +38,16 @@ def _parse_dotenv_line(line: str) -> tuple[str, str] | None:
     return key, value
 
 
+def _normalize_upstream_base_url(value: str | None) -> str:
+    base = (value or "").strip().rstrip("/")
+    if not base:
+        return ""
+    for suffix in ("/v1/chat/completions", "/v1/models", "/v1"):
+        if base.endswith(suffix):
+            return base[: -len(suffix)].rstrip("/")
+    return base
+
+
 def load_dotenv_if_present(path: str | None = None, *, override: bool = False) -> str | None:
     env_path = Path(path or os.environ.get("PROXY_ENV_FILE") or ".env")
     if not env_path.is_file():
@@ -72,12 +82,16 @@ class ProxyConfig:
     retry_tool_hallucination: bool
     inject_tool_discipline: bool
 
+    def __post_init__(self):
+        self.upstream_base = _normalize_upstream_base_url(self.upstream_base)
+        self.upstream_auth_url = (self.upstream_auth_url or "").rstrip("/")
+
     @classmethod
     def from_env(cls) -> "ProxyConfig":
         return cls(
-            upstream_base=(os.environ.get("SERPRO_LLM_BASE_URL") or "").rstrip("/"),
+            upstream_base=os.environ.get("SERPRO_LLM_BASE_URL") or "",
             upstream_key=(os.environ.get("SERPRO_LLM_ACCESS_TOKEN") or ""),
-            upstream_auth_url=(os.environ.get("SERPRO_LLM_AUTH_URL") or "").rstrip("/"),
+            upstream_auth_url=os.environ.get("SERPRO_LLM_AUTH_URL") or "",
             upstream_client_id=os.environ.get("SERPRO_LLM_CLIENT_ID", ""),
             upstream_client_secret=os.environ.get("SERPRO_LLM_CLIENT_SECRET", ""),
             upstream_oauth_refresh_skew_secs=int(os.environ.get("PROXY_OAUTH_REFRESH_SKEW_SECS", "30")),
@@ -139,9 +153,9 @@ def build_arg_parser(defaults: ProxyConfig) -> argparse.ArgumentParser:
 
 def config_from_args(args: argparse.Namespace) -> ProxyConfig:
     return ProxyConfig(
-        upstream_base=(args.upstream_base or "").rstrip("/"),
+        upstream_base=args.upstream_base or "",
         upstream_key=args.upstream_key or "",
-        upstream_auth_url=(args.upstream_auth_url or "").rstrip("/"),
+        upstream_auth_url=args.upstream_auth_url or "",
         upstream_client_id=args.upstream_client_id or "",
         upstream_client_secret=args.upstream_client_secret or "",
         upstream_oauth_refresh_skew_secs=max(0, int(args.upstream_oauth_refresh_skew_secs)),

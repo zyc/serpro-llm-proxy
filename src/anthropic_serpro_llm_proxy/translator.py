@@ -73,6 +73,42 @@ def anthropic_system_to_openai_messages(system):
     return out
 
 
+def _system_text(system) -> str:
+    if isinstance(system, str):
+        return system
+    if isinstance(system, list):
+        parts = []
+        for block in system:
+            if isinstance(block, dict) and block.get("type") == "text":
+                parts.append(block.get("text", ""))
+        return "\n".join(x for x in parts if x)
+    return ""
+
+
+def _tool_names(tools) -> set[str]:
+    names = set()
+    for tool in tools or []:
+        if isinstance(tool, dict):
+            name = tool.get("name")
+            if isinstance(name, str) and name:
+                names.add(name)
+    return names
+
+
+def _looks_like_plan_mode(system) -> bool:
+    text = _system_text(system).lower()
+    if not text:
+        return False
+    needles = (
+        "collaboration mode: plan",
+        "plan mode on",
+        "permission-mode plan",
+        "permission mode: plan",
+        "mode: plan",
+    )
+    return any(n in text for n in needles)
+
+
 def _tool_discipline_system_message():
     return {
         "role": "system",
@@ -81,6 +117,18 @@ def _tool_discipline_system_message():
             "Do not pretend to run commands, browse, fetch, or inspect files. Emit tool calls when needed. "
             "If a tool call fails due to sandbox, permission, access denied, or similar execution constraints, "
             "prefer another tool call (or an adjusted command) when appropriate rather than stopping with a generic apology."
+        ),
+    }
+
+
+def _plan_mode_followup_system_message():
+    return {
+        "role": "system",
+        "content": (
+            "You are operating in plan mode. Do not silently end after a substantial plan/analysis/review if a natural next step "
+            "requires user confirmation. When the `request_user_input` tool is available, prefer using it at the end to ask a short "
+            "keyboard-select question about next action (for example: implement now, refine scope, or stop). Avoid repeated prompts "
+            "if the user already gave a clear next step."
         ),
     }
 
@@ -245,7 +293,11 @@ def anthropic_tools_to_openai(tools):
 def anthropic_to_openai(body: dict, options: TranslationOptions) -> dict:
     messages = anthropic_system_to_openai_messages(body.get("system")) + anthropic_messages_to_openai(body.get("messages", []))
     if body.get("tools") and options.inject_tool_discipline:
-        messages = [_tool_discipline_system_message()] + messages
+        injected = [_tool_discipline_system_message()]
+        tool_names = _tool_names(body.get("tools"))
+        if "request_user_input" in tool_names and _looks_like_plan_mode(body.get("system")):
+            injected.append(_plan_mode_followup_system_message())
+        messages = injected + messages
 
     payload = {"model": body["model"], "messages": messages}
     for k in ("max_tokens", "temperature", "top_p"):
@@ -282,9 +334,8 @@ def _openai_finish_to_anthropic_stop(finish_reason):
 def openai_to_anthropic(openai_resp: dict, requested_model: str) -> dict:
     choice = (openai_resp.get("choices") or [{}])[0]
     message = choice.get("message") or {}
+    # Never surface provider reasoning traces as visible assistant text.
     text = message.get("content") if isinstance(message.get("content"), str) else ""
-    if not text:
-        text = message.get("reasoning_content") or ""
     blocks = [{"type": "text", "text": text}] if text else []
     for tc in message.get("tool_calls") or []:
         if not isinstance(tc, dict):
@@ -342,12 +393,31 @@ def looks_like_tool_hallucination(text: str) -> bool:
     return any(x in t for x in [
         "vou usar a ferramenta", "simulando", "não tenho acesso direto", "não posso executar comandos",
         "não tenho acesso em tempo real", "webfetch", "você precisará me fornecer",
-        "permission denied", "access denied", "sandbox"
+        "permission denied", "access denied", "sandbox",
+        "askuserquestion", "request_user_input", "\"questions\":", "multiselect"
     ])
 
 
 def openai_message_summary(openai_resp: dict) -> dict:
     choice = (openai_resp.get("choices") or [{}])[0]
     msg = choice.get("message") or {}
-    text = msg.get("content") if isinstance(msg.get("content"), str) else (msg.get("reasoning_content") or "")
-    return {"finish_reason": choice.get("finish_reason"), "tool_calls": len(msg.get("tool_calls") or []), "text_preview": text[:200]}
+    tool_calls = msg.get("tool_calls") or []
+    if isinstance(msg.get("content"), str):
+        text = msg.get("content", "")
+    else:
+        reasoning = msg.get("reasoning_content")
+        text = reasoning if isinstance(reasoning, str) else ""
+    tool_call_names = []
+    for tc in tool_calls:
+        if not isinstance(tc, dict):
+            continue
+        fn = tc.get("function") or {}
+        name = fn.get("name")
+        if isinstance(name, str) and name:
+            tool_call_names.append(name)
+    return {
+        "finish_reason": choice.get("finish_reason"),
+        "tool_calls": len(tool_calls),
+        "tool_call_names": tool_call_names,
+        "text_preview": text[:200],
+    }

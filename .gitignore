@@ -23,6 +23,7 @@ htmlcov/
 
 # Local test artifacts
 .claude_proxy_tool_test.txt
+.tmp_claude_cli_read_probe.txt
 
 # macOS
 .DS_Store

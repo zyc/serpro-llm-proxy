@@ -10,6 +10,8 @@ Proxy local que expõe endpoints compatíveis com Anthropic (`/v1/messages`) e e
 - Retentativa heurística quando há erro de permissão/sandbox e o modelo deixa de emitir `tool_calls`
 - Estrutura em pacote Python (`src/`) com `Poetry`
 - Testes unitários + e2e local (fake upstream) + e2e real opcional
+- Suíte opcional de regressão com `claude` CLI real (`Read`/`Bash`) via proxy
+- Suíte opcional de regressão com `claude` CLI real em `--permission-mode plan`
 
 ## Requisitos
 
@@ -69,6 +71,11 @@ O proxy não consegue, sozinho, garantir:
 - que o Claude Code sempre solicitará permissão ao usuário (isso é comportamento do cliente Claude Code)
 - execução/semântica de MCP servers (o proxy só vê `tools/tool_use/tool_result`, não o runtime MCP interno do cliente)
 
+Suporte a `plan mode`:
+
+- o proxy é agnóstico ao `permission mode` do Claude Code (transporta o mesmo protocolo Anthropic)
+- foi adicionada regressão opcional com `claude --permission-mode plan` via proxy para validar compatibilidade ponta a ponta
+
 Para reduzir regressões, o projeto inclui testes e checklist em `docs/`.
 
 ## Testes
@@ -91,6 +98,35 @@ Rodar e2e real usando `tests/env/.env.test.e2e` (reutiliza `.env` por padrão):
 PROXY_TEST_REAL_UPSTREAM=1 \
 poetry run pytest tests/e2e/test_proxy_real_upstream.py -m real_upstream
 ```
+
+Rodar regressão opcional com `claude` CLI real (via proxy + SERPRO):
+
+```bash
+PROXY_TEST_CLAUDE_CLI=1 \
+poetry run pytest tests/e2e/test_claude_cli_real.py -m claude_cli
+```
+
+Por padrão, testes marcados `real_upstream` e `claude_cli` ficam `deselected` (não executados) na suíte padrão. Isso evita `skip` e mantém a suíte local determinística.
+
+Inclui:
+
+- `Read` / `Bash` smoke
+- `--permission-mode plan` smoke
+
+## Qualidade (Lint/Tipos)
+
+```bash
+poetry run ruff check .
+poetry run mypy
+```
+
+## CI
+
+Workflow: `.github/workflows/ci.yml`
+
+- `checks` (push/PR): `ruff` + `mypy` + suíte padrão (`pytest`)
+- `real-upstream-e2e` (manual): usa segredos `SERPRO_LLM_*`
+- `claude-cli-e2e` (manual, runner `self-hosted`): usa `claude` CLI real + segredos `SERPRO_LLM_*`
 
 ## Estrutura do projeto
 
@@ -150,5 +186,6 @@ poetry.lock
 
 - `docs/architecture.md` (arquitetura e fluxo de autenticação/tradução)
 - `docs/testing.md` (estratégia, como rodar, e2e real/opcional)
+- `docs/claude-code-permissions-validation.md` (roteiro manual para validar prompts de permissão/elevação no cliente)
 - `docs/regression-checklist.md` (checklist para evitar regressões)
 - `docs/pending-verification-and-gaps.md` (funcionalidades ainda não verificadas/implementadas)

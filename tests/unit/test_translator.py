@@ -3,10 +3,12 @@ from __future__ import annotations
 import pytest
 
 from anthropic_serpro_llm_proxy.translator import (
-    TranslationOptions,
     TranslationError,
+    TranslationOptions,
     anthropic_stream_events_from_response,
     anthropic_to_openai,
+    looks_like_tool_hallucination,
+    openai_message_summary,
     openai_to_anthropic,
     request_has_permission_denied_tool_result,
 )
@@ -47,6 +49,27 @@ def test_anthropic_to_openai_maps_tools_and_tool_result():
     assert any(m.get("role") == "tool" and m.get("tool_call_id") == "toolu_1" for m in payload["messages"])
 
 
+def test_anthropic_to_openai_injects_plan_mode_followup_discipline_when_request_user_input_available():
+    body = {
+        "model": "gpt-oss-120b",
+        "system": "# Collaboration Mode: Plan\nUse plan mode semantics.",
+        "messages": [{"role": "user", "content": "Faça uma análise."}],
+        "tools": [
+            {"name": "Read", "description": "Read", "input_schema": {"type": "object", "properties": {}}},
+            {
+                "name": "request_user_input",
+                "description": "Ask user",
+                "input_schema": {"type": "object", "properties": {"questions": {"type": "array"}}},
+            },
+        ],
+    }
+    payload = anthropic_to_openai(body, TranslationOptions())
+    system_messages = [m for m in payload["messages"] if m.get("role") == "system"]
+    contents = [str(m.get("content", "")) for m in system_messages]
+    assert any("Emit tool calls when needed" in c for c in contents)
+    assert any("request_user_input" in c and "plan mode" in c.lower() for c in contents)
+
+
 def test_openai_to_anthropic_and_stream_events_include_tool_use():
     openai_resp = {
         "id": "chatcmpl_123",
@@ -79,6 +102,106 @@ def test_openai_to_anthropic_and_stream_events_include_tool_use():
     assert "content_block_start" in names
     assert "content_block_delta" in names
     assert "message_stop" in names
+
+
+def test_openai_to_anthropic_maps_multiple_tool_calls_in_order():
+    openai_resp = {
+        "id": "chatcmpl_multi_tools",
+        "choices": [
+            {
+                "finish_reason": "tool_calls",
+                "message": {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": "call_1",
+                            "type": "function",
+                            "function": {"name": "Read", "arguments": "{\"path\":\"README.md\"}"},
+                        },
+                        {
+                            "id": "call_2",
+                            "type": "function",
+                            "function": {"name": "Bash", "arguments": "{\"cmd\":\"pwd\"}"},
+                        },
+                    ],
+                },
+            }
+        ],
+        "usage": {"prompt_tokens": 10, "completion_tokens": 8},
+    }
+    anthropic_resp = openai_to_anthropic(openai_resp, "gpt-oss-120b")
+    tool_blocks = [b for b in anthropic_resp["content"] if b["type"] == "tool_use"]
+    assert [b["name"] for b in tool_blocks] == ["Read", "Bash"]
+    assert tool_blocks[0]["input"] == {"path": "README.md"}
+    assert tool_blocks[1]["input"] == {"cmd": "pwd"}
+
+
+def test_openai_message_summary_includes_tool_call_names():
+    openai_resp = {
+        "choices": [
+            {
+                "finish_reason": "tool_calls",
+                "message": {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {"type": "function", "function": {"name": "Read", "arguments": "{}"}},
+                        {"type": "function", "function": {"name": "Bash", "arguments": "{}"}},
+                    ],
+                },
+            }
+        ]
+    }
+    summary = openai_message_summary(openai_resp)
+    assert summary["tool_calls"] == 2
+    assert summary["tool_call_names"] == ["Read", "Bash"]
+
+
+def test_openai_to_anthropic_does_not_expose_reasoning_content():
+    openai_resp = {
+        "id": "chatcmpl_reasoning",
+        "choices": [
+            {
+                "finish_reason": "stop",
+                "message": {
+                    "role": "assistant",
+                    "content": "",
+                    "reasoning_content": "We need to follow plan mode and ask a question.",
+                },
+            }
+        ],
+        "usage": {"prompt_tokens": 10, "completion_tokens": 5},
+    }
+    anthropic_resp = openai_to_anthropic(openai_resp, "gpt-oss-120b")
+    assert anthropic_resp["content"] == [{"type": "text", "text": ""}]
+
+
+def test_looks_like_tool_hallucination_detects_pseudo_tool_json_patterns():
+    text = (
+        "We need to follow plan mode and use AskUserQuestion.\n"
+        '{"questions":[{"header":"Exploration permission","multiSelect":false}]}'
+    )
+    assert looks_like_tool_hallucination(text) is True
+
+
+def test_anthropic_to_openai_does_not_inject_plan_mode_followup_discipline_in_default_mode():
+    body = {
+        "model": "gpt-oss-120b",
+        "system": "# Collaboration Mode: Default",
+        "messages": [{"role": "user", "content": "Faça uma análise."}],
+        "tools": [
+            {
+                "name": "request_user_input",
+                "description": "Ask user",
+                "input_schema": {"type": "object", "properties": {"questions": {"type": "array"}}},
+            }
+        ],
+    }
+    payload = anthropic_to_openai(body, TranslationOptions())
+    system_messages = [m for m in payload["messages"] if m.get("role") == "system"]
+    plan_mode_msgs = [m for m in system_messages if "keyboard-select question" in str(m.get("content", ""))]
+    assert plan_mode_msgs == []
 
 
 def test_anthropic_to_openai_maps_image_blocks():

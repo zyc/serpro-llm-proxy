@@ -1,7 +1,7 @@
 from __future__ import annotations
 
-import json
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from http.server import ThreadingHTTPServer
 
@@ -49,12 +49,13 @@ def _running_proxy_against_fake(
     *,
     oauth_refresh_skew_secs: int = 0,
     retry_tool_hallucination: bool = False,
+    upstream_base_suffix: str = "/gateway",
 ):
     fake_port = find_free_port()
     fake_server = ThreadingHTTPServer(("127.0.0.1", fake_port), make_fake_upstream_handler(state))
     with running_http_server(fake_server):
         cfg = _proxy_cfg(
-            upstream_base=f"http://127.0.0.1:{fake_port}/gateway",
+            upstream_base=f"http://127.0.0.1:{fake_port}{upstream_base_suffix}",
             auth_url=f"http://127.0.0.1:{fake_port}/oauth2/token",
             oauth_refresh_skew_secs=oauth_refresh_skew_secs,
             retry_tool_hallucination=retry_tool_hallucination,
@@ -78,6 +79,25 @@ def test_health_and_models_via_oauth():
         assert "gpt-oss-120b" in ids
         assert fake.token_requests == 1
         assert fake.models_requests == 1
+
+
+@pytest.mark.e2e
+def test_accepts_upstream_base_url_with_v1_suffix_without_generating_double_v1_paths():
+    state = FakeUpstreamState()
+    with _running_proxy_against_fake(state, upstream_base_suffix="/gateway/v1") as (fake, proxy_url):
+        status, body = http_json(
+            "POST",
+            f"{proxy_url}/v1/messages",
+            payload={
+                "model": "gpt-oss-120b",
+                "max_tokens": 32,
+                "messages": [{"role": "user", "content": "Responda apenas OK"}],
+            },
+            headers={"anthropic-version": "2023-06-01"},
+        )
+        assert status == 200
+        assert body["content"][0]["text"] == "OK"
+        assert fake.chat_requests == 1
 
 
 @pytest.mark.e2e
@@ -172,6 +192,32 @@ def test_tool_call_roundtrip_and_stream_sse():
         assert status == 200
         text_blocks = [b for b in second["content"] if b["type"] == "text"]
         assert any("tool_result:pong" in b["text"] for b in text_blocks)
+
+
+@pytest.mark.e2e
+def test_multiple_tool_calls_roundtrip_supports_subagent_style_flow():
+    state = FakeUpstreamState(multi_tool_calls_mode=True)
+    with _running_proxy_against_fake(state) as (_, proxy_url):
+        headers = {"anthropic-version": "2023-06-01"}
+        status, body = http_json(
+            "POST",
+            f"{proxy_url}/v1/messages",
+            payload={
+                "model": "gpt-oss-120b",
+                "max_tokens": 128,
+                "messages": [{"role": "user", "content": "Use múltiplas ferramentas em paralelo se fizer sentido."}],
+                "tools": [
+                    {"name": "Read", "description": "Read file", "input_schema": {"type": "object", "properties": {"path": {"type": "string"}}}},
+                    {"name": "Bash", "description": "Run command", "input_schema": {"type": "object", "properties": {"cmd": {"type": "string"}}}},
+                ],
+            },
+            headers=headers,
+        )
+        assert status == 200
+        tool_blocks = [b for b in body["content"] if isinstance(b, dict) and b.get("type") == "tool_use"]
+        assert len(tool_blocks) == 2
+        assert [b["name"] for b in tool_blocks] == ["Read", "Bash"]
+        assert body["stop_reason"] == "tool_use"
 
 
 @pytest.mark.e2e
@@ -332,3 +378,61 @@ def test_permission_denied_tool_result_can_trigger_retry_with_required_tool_choi
         )
         assert status == 200
         assert any(b.get("type") == "tool_use" for b in body["content"])
+
+
+@pytest.mark.e2e
+def test_tool_hallucination_pseudo_json_can_trigger_retry_with_required_tool_choice():
+    state = FakeUpstreamState(tool_hallucination_retry_mode=True)
+    with _running_proxy_against_fake(state, retry_tool_hallucination=True) as (_, proxy_url):
+        status, body = http_json(
+            "POST",
+            f"{proxy_url}/v1/messages",
+            payload={
+                "model": "gpt-oss-120b",
+                "max_tokens": 128,
+                "messages": [{"role": "user", "content": "Peça confirmação ao usuário usando a tool apropriada."}],
+                "tools": [
+                    {"name": "read", "description": "Read", "input_schema": {"type": "object", "properties": {"path": {"type": "string"}}}},
+                    {
+                        "name": "request_user_input",
+                        "description": "Ask user",
+                        "input_schema": {"type": "object", "properties": {"questions": {"type": "array"}}},
+                    },
+                ],
+            },
+            headers={"anthropic-version": "2023-06-01"},
+        )
+        assert status == 200
+        assert any(b.get("type") == "tool_use" for b in body["content"])
+        assert not any(
+            b.get("type") == "text" and "askuserquestion" in b.get("text", "").lower()
+            for b in body["content"]
+            if isinstance(b, dict)
+        )
+
+
+@pytest.mark.e2e
+def test_concurrent_requests_share_single_oauth_refresh_per_burst():
+    state = FakeUpstreamState(token_expires_in=1, token_response_delay_secs=0.2)
+    with _running_proxy_against_fake(state, oauth_refresh_skew_secs=0) as (fake, proxy_url):
+        headers = {"anthropic-version": "2023-06-01"}
+        payload = {
+            "model": "gpt-oss-120b",
+            "max_tokens": 32,
+            "messages": [{"role": "user", "content": "Responda apenas OK"}],
+        }
+
+        def call_once():
+            status, body = http_json("POST", f"{proxy_url}/v1/messages", payload=payload, headers=headers, timeout=10)
+            assert status == 200
+            assert body["role"] == "assistant"
+            return body
+
+        with ThreadPoolExecutor(max_workers=8) as ex:
+            list(ex.map(lambda _: call_once(), range(8)))
+        assert fake.token_requests == 1
+
+        time.sleep(1.2)  # force token expiry
+        with ThreadPoolExecutor(max_workers=8) as ex:
+            list(ex.map(lambda _: call_once(), range(8)))
+        assert fake.token_requests == 2

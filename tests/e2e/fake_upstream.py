@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import threading
+import time
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler
 from urllib.parse import parse_qs, urlsplit
@@ -10,11 +11,14 @@ from urllib.parse import parse_qs, urlsplit
 @dataclass
 class FakeUpstreamState:
     token_expires_in: int = 3600
+    token_response_delay_secs: float = 0.0
     token_requests: int = 0
     models_requests: int = 0
     chat_requests: int = 0
     force_chat_401_once: bool = False
     permission_retry_mode: bool = False
+    tool_hallucination_retry_mode: bool = False
+    multi_tool_calls_mode: bool = False
     _forced_401_done: bool = False
     current_token: str = ""
     last_chat_payload: dict | None = None
@@ -100,6 +104,8 @@ def make_fake_upstream_handler(state: FakeUpstreamState):
                 form = parse_qs((self.rfile.read(length) if length else b"").decode("utf-8"))
                 if (form.get("grant_type") or [""])[0] != "client_credentials":
                     return self._write_json(400, {"error": "unsupported_grant_type"})
+                if state.token_response_delay_secs > 0:
+                    time.sleep(state.token_response_delay_secs)
                 token = state.issue_token()
                 return self._write_json(
                     200,
@@ -157,6 +163,84 @@ def make_fake_upstream_handler(state: FakeUpstreamState):
                     )
 
                 if has_tools and not has_tool_result:
+                    if state.tool_hallucination_retry_mode:
+                        if payload.get("tool_choice") == "required":
+                            return self._write_json(
+                                200,
+                                {
+                                    "id": "chatcmpl_tool_retry",
+                                    "choices": [
+                                        {
+                                            "finish_reason": "tool_calls",
+                                            "message": {
+                                                "role": "assistant",
+                                                "content": "",
+                                                "tool_calls": [
+                                                    {
+                                                        "id": "call_retry_after_hallucination",
+                                                        "type": "function",
+                                                        "function": {"name": "read", "arguments": json.dumps({"path": "README.md"})},
+                                                    }
+                                                ],
+                                            },
+                                        }
+                                    ],
+                                    "usage": {"prompt_tokens": 120, "completion_tokens": 12},
+                                    "model": model,
+                                },
+                            )
+                        return self._write_json(
+                            200,
+                            {
+                                "id": "chatcmpl_tool_hallucination",
+                                "choices": [
+                                    {
+                                        "finish_reason": "stop",
+                                        "message": {
+                                            "role": "assistant",
+                                            "content": (
+                                                "We need to follow plan mode and call AskUserQuestion.\n"
+                                                '{"questions":[{"header":"Exploration permission","multiSelect":false}]}'
+                                            ),
+                                        },
+                                    }
+                                ],
+                                "usage": {"prompt_tokens": 100, "completion_tokens": 20},
+                                "model": model,
+                            },
+                        )
+                    if state.multi_tool_calls_mode:
+                        tools = payload.get("tools") or []
+                        names = []
+                        for t in tools[:2]:
+                            fn = (t.get("function") or {}) if isinstance(t, dict) else {}
+                            if fn.get("name"):
+                                names.append(fn["name"])
+                        if not names:
+                            names = ["echo_tool", "echo_tool_2"]
+                        if len(names) == 1:
+                            names.append(names[0])
+                        tool_calls = [
+                            {
+                                "id": "call_fake_multi_1",
+                                "type": "function",
+                                "function": {"name": names[0], "arguments": json.dumps({"path": "README.md"})},
+                            },
+                            {
+                                "id": "call_fake_multi_2",
+                                "type": "function",
+                                "function": {"name": names[1], "arguments": json.dumps({"cmd": "pwd"})},
+                            },
+                        ]
+                        return self._write_json(
+                            200,
+                            {
+                                "id": "chatcmpl_fake_multi_tools",
+                                "choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": "", "tool_calls": tool_calls}}],
+                                "usage": {"prompt_tokens": 100, "completion_tokens": 20},
+                                "model": model,
+                            },
+                        )
                     tool = ((payload.get("tools") or [{}])[0].get("function") or {})
                     fn_name = tool.get("name", "echo_tool")
                     arg_key = "text"

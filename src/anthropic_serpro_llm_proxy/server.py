@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 import json
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -11,8 +12,8 @@ from .auth import UpstreamAuthProvider
 from .config import ProxyConfig
 from .logging_utils import Logger
 from .translator import (
-    TranslationOptions,
     TranslationError,
+    TranslationOptions,
     anthropic_error,
     anthropic_stream_events_from_response,
     anthropic_to_openai,
@@ -24,6 +25,20 @@ from .translator import (
 )
 
 
+def _truncate_log_text(value: str, limit: int = 500) -> str:
+    if len(value) <= limit:
+        return value
+    return f"{value[:limit]}...<truncated>"
+
+
+def _is_client_disconnect_error(exc: BaseException) -> bool:
+    if isinstance(exc, (BrokenPipeError, ConnectionResetError)):
+        return True
+    if isinstance(exc, OSError):
+        return exc.errno in (errno.EPIPE, errno.ECONNRESET, errno.ECONNABORTED)
+    return False
+
+
 def _send_common_headers(handler: BaseHTTPRequestHandler, content_type: str):
     handler.send_header("Content-Type", content_type)
     handler.send_header("Access-Control-Allow-Origin", "*")
@@ -32,18 +47,30 @@ def _send_common_headers(handler: BaseHTTPRequestHandler, content_type: str):
 
 
 def _write_json(handler: BaseHTTPRequestHandler, status: int, payload: dict):
-    data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-    handler.send_response(status)
-    _send_common_headers(handler, "application/json")
-    handler.send_header("Content-Length", str(len(data)))
-    handler.end_headers()
-    handler.wfile.write(data)
+    try:
+        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        handler.send_response(status)
+        _send_common_headers(handler, "application/json")
+        handler.send_header("Content-Length", str(len(data)))
+        handler.end_headers()
+        handler.wfile.write(data)
+        return True
+    except OSError as exc:
+        if _is_client_disconnect_error(exc):
+            return False
+        raise
 
 
 def _write_sse(handler: BaseHTTPRequestHandler, event: str, payload: dict):
-    chunk = f"event: {event}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n".encode("utf-8")
-    handler.wfile.write(chunk)
-    handler.wfile.flush()
+    try:
+        chunk = f"event: {event}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n".encode("utf-8")
+        handler.wfile.write(chunk)
+        handler.wfile.flush()
+        return True
+    except OSError as exc:
+        if _is_client_disconnect_error(exc):
+            return False
+        raise
 
 
 def _read_json(handler: BaseHTTPRequestHandler):
@@ -109,7 +136,9 @@ def _call_upstream_models(cfg: ProxyConfig, auth: UpstreamAuthProvider, logger: 
     return _request_upstream_json(cfg, auth, path="/v1/models", method="GET", logger=logger)
 
 
-def make_handler(cfg: ProxyConfig, logger: Logger):
+from typing import Any
+
+def make_handler(cfg: ProxyConfig, logger: Any):
     translation_opts = TranslationOptions(
         inject_tool_discipline=cfg.inject_tool_discipline,
         force_tool_choice=cfg.force_tool_choice,
@@ -123,16 +152,43 @@ def make_handler(cfg: ProxyConfig, logger: Logger):
             parts = urlsplit(self.path)
             return parts.path.rstrip("/") or "/", parse_qs(parts.query)
 
+        def _write_json_response(self, status: int, payload: dict, *, method: str, phase: str, req_id: str | None = None, path: str | None = None):
+            if _write_json(self, status, payload) is False:
+                logger.log(
+                    "info",
+                    "client_disconnected",
+                    req_id=req_id,
+                    method=method,
+                    path=path or getattr(self, "path", ""),
+                    phase=phase,
+                    error_type="BrokenPipeOrConnectionReset",
+                )
+                self.close_connection = True
+
         def do_OPTIONS(self):
-            self.send_response(204)
-            _send_common_headers(self, "application/json")
-            self.end_headers()
+            try:
+                self.send_response(204)
+                _send_common_headers(self, "application/json")
+                self.end_headers()
+            except OSError as exc:
+                if _is_client_disconnect_error(exc):
+                    logger.log(
+                        "info",
+                        "client_disconnected",
+                        method="OPTIONS",
+                        path=getattr(self, "path", ""),
+                        phase="options_headers",
+                        error_type=type(exc).__name__,
+                        errno=getattr(exc, "errno", None),
+                    )
+                    self.close_connection = True
+                    return
+                raise
 
         def do_GET(self):
             path, _ = self._route_key()
             if path in ("/", "/health"):
-                return _write_json(
-                    self,
+                return self._write_json_response(
                     200,
                     {
                         "ok": True,
@@ -141,51 +197,110 @@ def make_handler(cfg: ProxyConfig, logger: Logger):
                         "upstream_auth_mode": upstream_auth.mode,
                         "tokenizer_mode": cfg.tokenizer_mode,
                     },
+                    method="GET",
+                    phase="health_response",
+                    path=path,
                 )
             if path == "/v1/models":
                 if not cfg.upstream_base or not upstream_auth.is_configured():
-                    return _write_json(self, 500, {"error": "missing_upstream_config"})
+                    return self._write_json_response(
+                        500,
+                        {"error": "missing_upstream_config"},
+                        method="GET",
+                        phase="models_missing_upstream_config",
+                        path=path,
+                    )
                 try:
-                    return _write_json(self, 200, _call_upstream_models(cfg, upstream_auth, logger))
+                    return self._write_json_response(
+                        200,
+                        _call_upstream_models(cfg, upstream_auth, logger),
+                        method="GET",
+                        phase="models_response",
+                        path=path,
+                    )
                 except Exception as exc:
-                    return _write_json(self, 502, {"error": "upstream_models_failed", "detail": str(exc)})
-            return _write_json(self, 404, {"error": "not_found"})
+                    return self._write_json_response(
+                        502,
+                        {"error": "upstream_models_failed", "detail": str(exc)},
+                        method="GET",
+                        phase="models_upstream_failed",
+                        path=path,
+                    )
+            return self._write_json_response(404, {"error": "not_found"}, method="GET", phase="not_found", path=path)
 
         def do_POST(self):
             req_id = uuid.uuid4().hex[:12]
             path, query = self._route_key()
 
             if path == "/api/event_logging/batch":
-                return _write_json(self, 200, {"ok": True})
+                return self._write_json_response(200, {"ok": True}, method="POST", phase="event_logging_batch", req_id=req_id, path=path)
 
             if cfg.local_api_key and _extract_local_auth(self) != cfg.local_api_key:
-                return _write_json(self, 401, {"error": "unauthorized", "detail": "invalid local api key"})
+                return self._write_json_response(
+                    401,
+                    {"error": "unauthorized", "detail": "invalid local api key"},
+                    method="POST",
+                    phase="local_auth_failed",
+                    req_id=req_id,
+                    path=path,
+                )
 
             try:
                 body = _read_json(self)
             except json.JSONDecodeError as exc:
-                return _write_json(self, 400, anthropic_error("invalid_request_error", f"invalid json: {exc}"))
+                return self._write_json_response(
+                    400,
+                    anthropic_error("invalid_request_error", f"invalid json: {exc}"),
+                    method="POST",
+                    phase="invalid_json",
+                    req_id=req_id,
+                    path=path,
+                )
 
             if path == "/v1/messages/count_tokens":
-                return _write_json(self, 200, {"input_tokens": estimate_input_tokens(body.get("messages", []), body.get("system"))})
+                return self._write_json_response(
+                    200,
+                    {"input_tokens": estimate_input_tokens(body.get("messages", []), body.get("system"))},
+                    method="POST",
+                    phase="count_tokens_response",
+                    req_id=req_id,
+                    path=path,
+                )
             if path != "/v1/messages":
-                return _write_json(self, 404, {"error": "not_found"})
+                return self._write_json_response(404, {"error": "not_found"}, method="POST", phase="not_found", req_id=req_id, path=path)
             if not cfg.upstream_base or not upstream_auth.is_configured():
-                return _write_json(
-                    self,
+                return self._write_json_response(
                     500,
                     anthropic_error(
                         "api_error",
                         "missing upstream config (set SERPRO_LLM_BASE_URL and OAuth2 vars SERPRO_LLM_AUTH_URL/SERPRO_LLM_CLIENT_ID/SERPRO_LLM_CLIENT_SECRET, or static token SERPRO_LLM_ACCESS_TOKEN)",
                     ),
+                    method="POST",
+                    phase="missing_upstream_config",
+                    req_id=req_id,
+                    path=path,
                 )
             if "model" not in body or "messages" not in body:
-                return _write_json(self, 400, anthropic_error("invalid_request_error", "model and messages are required"))
+                return self._write_json_response(
+                    400,
+                    anthropic_error("invalid_request_error", "model and messages are required"),
+                    method="POST",
+                    phase="missing_required_fields",
+                    req_id=req_id,
+                    path=path,
+                )
 
             try:
                 upstream_payload = anthropic_to_openai(body, translation_opts)
             except TranslationError as exc:
-                return _write_json(self, 400, anthropic_error("invalid_request_error", str(exc)))
+                return self._write_json_response(
+                    400,
+                    anthropic_error("invalid_request_error", str(exc)),
+                    method="POST",
+                    phase="translation_error",
+                    req_id=req_id,
+                    path=path,
+                )
             logger.log(
                 "info",
                 "request",
@@ -247,14 +362,47 @@ def make_handler(cfg: ProxyConfig, logger: Logger):
                         logger.log("info", "tools_in_response_retry", req_id=req_id, **openai_message_summary(upstream_json))
             except HTTPError as exc:
                 detail = exc.read().decode("utf-8", errors="replace")
-                logger.log("error", "upstream_http_error", req_id=req_id, status=exc.code)
-                return _write_json(self, exc.code, anthropic_error("api_error", detail))
+                upstream_url = getattr(exc, "url", None)
+                hint = None
+                if exc.code == 404 and isinstance(upstream_url, str) and "/v1/v1/" in upstream_url:
+                    hint = "SERPRO_LLM_BASE_URL parece incluir '/v1'; configure sem esse sufixo"
+                logger.log(
+                    "error" if exc.code >= 500 else "warn",
+                    "upstream_http_error",
+                    req_id=req_id,
+                    status=exc.code,
+                    upstream_url=upstream_url,
+                    detail_preview=_truncate_log_text(detail),
+                    hint=hint,
+                )
+                return self._write_json_response(
+                    exc.code,
+                    anthropic_error("api_error", detail),
+                    method="POST",
+                    phase="upstream_http_error_response",
+                    req_id=req_id,
+                    path=path,
+                )
             except URLError as exc:
                 logger.log("error", "upstream_unreachable", req_id=req_id, detail=str(exc))
-                return _write_json(self, 502, anthropic_error("api_error", str(exc)))
+                return self._write_json_response(
+                    502,
+                    anthropic_error("api_error", str(exc)),
+                    method="POST",
+                    phase="upstream_unreachable_response",
+                    req_id=req_id,
+                    path=path,
+                )
             except Exception as exc:
                 logger.log("error", "upstream_invalid_response", req_id=req_id, detail=str(exc))
-                return _write_json(self, 502, anthropic_error("api_error", str(exc)))
+                return self._write_json_response(
+                    502,
+                    anthropic_error("api_error", str(exc)),
+                    method="POST",
+                    phase="upstream_invalid_response_error",
+                    req_id=req_id,
+                    path=path,
+                )
 
             anthropic_resp = openai_to_anthropic(upstream_json, body["model"])
             logger.log(
@@ -267,20 +415,54 @@ def make_handler(cfg: ProxyConfig, logger: Logger):
             )
 
             if body.get("stream"):
-                self.send_response(200)
-                _send_common_headers(self, "text/event-stream")
-                self.send_header("Cache-Control", "no-cache")
-                self.end_headers()
+                try:
+                    self.send_response(200)
+                    _send_common_headers(self, "text/event-stream")
+                    self.send_header("Cache-Control", "no-cache")
+                    self.end_headers()
+                except OSError as exc:
+                    if _is_client_disconnect_error(exc):
+                        logger.log(
+                            "info",
+                            "client_disconnected",
+                            req_id=req_id,
+                            method="POST",
+                            path=path,
+                            phase="stream_headers",
+                            error_type=type(exc).__name__,
+                            errno=getattr(exc, "errno", None),
+                        )
+                        self.close_connection = True
+                        return
+                    raise
                 for event, payload in anthropic_stream_events_from_response(anthropic_resp):
-                    _write_sse(self, event, payload)
+                    if _write_sse(self, event, payload) is False:
+                        logger.log(
+                            "info",
+                            "client_disconnected",
+                            req_id=req_id,
+                            method="POST",
+                            path=path,
+                            phase="stream_write_sse",
+                            error_type="BrokenPipeOrConnectionReset",
+                        )
+                        self.close_connection = True
+                        return
                 self.close_connection = True
                 return
 
-            return _write_json(self, 200, anthropic_resp)
+            return self._write_json_response(
+                200,
+                anthropic_resp,
+                method="POST",
+                phase="write_json_response",
+                req_id=req_id,
+                path=path,
+            )
 
-        def log_message(self, fmt, *args):
+        def log_message(self, format: str, *args):
             if cfg.debug:
-                super().log_message(fmt, *args)
+                super().log_message(format, *args)
 
     return Handler
 

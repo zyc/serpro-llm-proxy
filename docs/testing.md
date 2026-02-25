@@ -67,6 +67,26 @@ PROXY_TEST_REAL_UPSTREAM=1 \
 poetry run pytest tests/e2e/test_proxy_real_upstream.py -m real_upstream
 ```
 
+### Regressão opcional com Claude CLI (`tests/e2e/test_claude_cli_real.py`)
+
+Cobrem (contra upstream real, via proxy):
+
+- `claude -p` com tool `Read`
+- `claude -p` com tool `Bash`
+- `claude -p --permission-mode plan` (smoke de compatibilidade)
+- modelos listados em `PROXY_TEST_REAL_MODELS`
+
+Comando:
+
+```bash
+PROXY_TEST_CLAUDE_CLI=1 \
+poetry run pytest tests/e2e/test_claude_cli_real.py -m claude_cli
+```
+
+Observação:
+
+- Testes `real_upstream` e `claude_cli` ficam `deselected` por padrão (não `skip`) na suíte normal.
+
 ## Observações do ambiente desta refatoração
 
 - Em sandboxes restritos, testes e2e podem falhar ao abrir sockets locais (`PermissionError`)
@@ -75,14 +95,20 @@ poetry run pytest tests/e2e/test_proxy_real_upstream.py -m real_upstream
 ## Recomendações de CI
 
 - Rodar sempre: unitários + e2e fake
+- Rodar sempre: `ruff` + `mypy`
 - Rodar e2e real:
   - manualmente, ou
   - em job protegido com segredos (`SERPRO_LLM_*`) e acesso à rede/VPN
+- Rodar `claude_cli`:
+  - job manual
+  - preferencialmente em runner `self-hosted` com `claude` CLI autenticado
 
 ## Futuras extensões de teste (sugeridas)
 
 - Testes de Claude CLI automatizados (smoke + tool-calling real)
+- Testes de Claude CLI para `WebFetch` (dependem da disponibilidade/estabilidade da tool no cliente)
 - Testes manuais/guiados de prompts de permissão do Claude Code (cliente interativo)
 - Casos multimodais (imagens)
 - Casos com PDFs/structured input
 - Fluxos multi-turn longos com muitas ferramentas
+- Testes de carga/concorrência com maior volume (atualmente há cobertura básica)

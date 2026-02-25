@@ -21,10 +21,10 @@ def _load_real_e2e_env(monkeypatch):
         load_dotenv_if_present(source_env)
     enabled = os.environ.get("PROXY_TEST_REAL_UPSTREAM", "0").lower() in ("1", "true", "yes", "on")
     if not enabled:
-        pytest.skip(f"real upstream e2e disabled; set PROXY_TEST_REAL_UPSTREAM=1 in {loaded or TEST_ENV_FILE}")
+        pytest.fail(f"real upstream e2e disabled; set PROXY_TEST_REAL_UPSTREAM=1 in {loaded or TEST_ENV_FILE}")
     cfg = ProxyConfig.from_env()
     if not cfg.upstream_base or not cfg.has_upstream_auth():
-        pytest.skip("missing SERPRO_LLM_* credentials for real upstream e2e")
+        pytest.fail("missing SERPRO_LLM_* credentials for real upstream e2e")
     return cfg
 
 
@@ -75,4 +75,3 @@ def test_real_upstream_health_models_and_messages(monkeypatch):
             assert status == 200
             assert body["role"] == "assistant"
             assert body["model"] == model
-

@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import os
 
-from anthropic_serpro_llm_proxy.config import ProxyConfig, load_dotenv_if_present
+import pytest
+
+from anthropic_serpro_llm_proxy.config import ProxyConfig, _normalize_upstream_base_url, load_dotenv_if_present
 
 
 def test_load_dotenv_and_serpro_aliases(tmp_path, monkeypatch):
@@ -35,3 +37,42 @@ def test_load_dotenv_and_serpro_aliases(tmp_path, monkeypatch):
     assert cfg.port == 9999
     assert cfg.has_upstream_oauth() is True
     assert cfg.has_upstream_auth() is True
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("https://example.local/gateway", "https://example.local/gateway"),
+        ("https://example.local/gateway/", "https://example.local/gateway"),
+        ("https://example.local/gateway/v1", "https://example.local/gateway"),
+        ("https://example.local/gateway/v1/", "https://example.local/gateway"),
+        ("https://example.local/gateway/v1/chat/completions", "https://example.local/gateway"),
+        ("https://example.local/gateway/v1/models", "https://example.local/gateway"),
+    ],
+)
+def test_normalize_upstream_base_url_handles_common_misconfigurations(raw, expected):
+    assert _normalize_upstream_base_url(raw) == expected
+
+
+def test_proxy_config_normalizes_upstream_base_when_instantiated_directly():
+    cfg = ProxyConfig(
+        upstream_base="https://example.local/gateway/v1",
+        upstream_key="",
+        upstream_auth_url="https://example.local/oauth2/token/",
+        upstream_client_id="cid",
+        upstream_client_secret="secret",
+        upstream_oauth_refresh_skew_secs=30,
+        host="127.0.0.1",
+        port=8787,
+        debug=False,
+        local_api_key=None,
+        log_json=True,
+        upstream_timeout_secs=180,
+        tokenizer_mode="heuristic",
+        trace_tools=False,
+        force_tool_choice="",
+        retry_tool_hallucination=False,
+        inject_tool_discipline=True,
+    )
+    assert cfg.upstream_base == "https://example.local/gateway"
+    assert cfg.upstream_auth_url == "https://example.local/oauth2/token"

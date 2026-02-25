@@ -1,0 +1,28 @@
+# Python
+__pycache__/
+*.py[cod]
+*.so
+
+# Packaging / build
+*.egg-info/
+build/
+dist/
+
+# Virtualenv / Poetry
+.venv/
+
+# Test / tooling caches
+.pytest_cache/
+.coverage
+.coverage.*
+htmlcov/
+
+# Local environment and secrets
+.env
+.env.local
+
+# Local test artifacts
+.claude_proxy_tool_test.txt
+
+# macOS
+.DS_Store

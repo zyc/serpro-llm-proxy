@@ -1,0 +1,203 @@
+from __future__ import annotations
+
+import json
+import threading
+from dataclasses import dataclass, field
+from http.server import BaseHTTPRequestHandler
+from urllib.parse import parse_qs, urlsplit
+
+
+@dataclass
+class FakeUpstreamState:
+    token_expires_in: int = 3600
+    token_requests: int = 0
+    models_requests: int = 0
+    chat_requests: int = 0
+    force_chat_401_once: bool = False
+    permission_retry_mode: bool = False
+    _forced_401_done: bool = False
+    current_token: str = ""
+    last_chat_payload: dict | None = None
+    lock: threading.Lock = field(default_factory=threading.Lock)
+
+    def issue_token(self) -> str:
+        with self.lock:
+            self.token_requests += 1
+            self.current_token = f"fake-token-{self.token_requests}"
+            return self.current_token
+
+    def should_force_401(self) -> bool:
+        with self.lock:
+            if self.force_chat_401_once and not self._forced_401_done:
+                self._forced_401_done = True
+                return True
+            return False
+
+    def record_models(self):
+        with self.lock:
+            self.models_requests += 1
+
+    def record_chat(self):
+        with self.lock:
+            self.chat_requests += 1
+
+    def set_last_chat_payload(self, payload: dict):
+        with self.lock:
+            self.last_chat_payload = payload
+
+
+def make_fake_upstream_handler(state: FakeUpstreamState):
+    class Handler(BaseHTTPRequestHandler):
+        server_version = "FakeSERPRO/0.1"
+
+        def _write_json(self, status: int, payload: dict):
+            data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def _read_json(self) -> dict:
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length) if length else b"{}"
+            return json.loads(raw.decode("utf-8"))
+
+        def _bearer_or_empty(self) -> str:
+            auth = self.headers.get("Authorization", "")
+            if auth.lower().startswith("bearer "):
+                return auth[7:].strip()
+            return ""
+
+        def _require_valid_bearer(self) -> bool:
+            if self._bearer_or_empty() != state.current_token:
+                self._write_json(401, {"error": "invalid_token"})
+                return False
+            return True
+
+        def do_GET(self):
+            path = urlsplit(self.path).path.rstrip("/") or "/"
+            if path == "/gateway/v1/models":
+                if not self._require_valid_bearer():
+                    return
+                state.record_models()
+                return self._write_json(
+                    200,
+                    {
+                        "object": "list",
+                        "data": [
+                            {"id": "gpt-oss-120b", "object": "model"},
+                            {"id": "mistral-small-3.2-24b-instruct", "object": "model"},
+                        ],
+                    },
+                )
+            self._write_json(404, {"error": "not_found"})
+
+        def do_POST(self):
+            path = urlsplit(self.path).path.rstrip("/") or "/"
+            if path == "/oauth2/token":
+                length = int(self.headers.get("Content-Length", "0"))
+                form = parse_qs((self.rfile.read(length) if length else b"").decode("utf-8"))
+                if (form.get("grant_type") or [""])[0] != "client_credentials":
+                    return self._write_json(400, {"error": "unsupported_grant_type"})
+                token = state.issue_token()
+                return self._write_json(
+                    200,
+                    {
+                        "access_token": token,
+                        "token_type": "Bearer",
+                        "expires_in": state.token_expires_in,
+                    },
+                )
+
+            if path == "/gateway/v1/chat/completions":
+                if not self._require_valid_bearer():
+                    return
+                if state.should_force_401():
+                    return self._write_json(401, {"error": "expired_token"})
+
+                state.record_chat()
+                payload = self._read_json()
+                state.set_last_chat_payload(payload)
+                messages = payload.get("messages") or []
+                has_tools = bool(payload.get("tools"))
+                has_tool_result = any(m.get("role") == "tool" for m in messages if isinstance(m, dict))
+                tool_contents = [str(m.get("content", "")) for m in messages if isinstance(m, dict) and m.get("role") == "tool"]
+                has_permission_tool_error = any(
+                    "[tool_error]" in c and ("permission" in c.lower() or "sandbox" in c.lower()) for c in tool_contents
+                )
+                model = payload.get("model", "test-model")
+
+                if state.permission_retry_mode and has_tools and has_tool_result and has_permission_tool_error:
+                    if payload.get("tool_choice") == "required":
+                        tool_calls = [
+                            {
+                                "id": "call_retry_after_permission",
+                                "type": "function",
+                                "function": {"name": "read", "arguments": json.dumps({"path": "README.md"})},
+                            }
+                        ]
+                        return self._write_json(
+                            200,
+                            {
+                                "id": "chatcmpl_permission_retry",
+                                "choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": "", "tool_calls": tool_calls}}],
+                                "usage": {"prompt_tokens": 120, "completion_tokens": 12},
+                                "model": model,
+                            },
+                        )
+                    return self._write_json(
+                        200,
+                        {
+                            "id": "chatcmpl_permission_apology",
+                            "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "Desculpe, houve permission denied e não posso continuar."}}],
+                            "usage": {"prompt_tokens": 100, "completion_tokens": 20},
+                            "model": model,
+                        },
+                    )
+
+                if has_tools and not has_tool_result:
+                    tool = ((payload.get("tools") or [{}])[0].get("function") or {})
+                    fn_name = tool.get("name", "echo_tool")
+                    arg_key = "text"
+                    props = (tool.get("parameters") or {}).get("properties") or {}
+                    if "path" in props:
+                        arg_key = "path"
+                    tool_calls = [
+                        {
+                            "id": "call_fake_1",
+                            "type": "function",
+                            "function": {"name": fn_name, "arguments": json.dumps({arg_key: "ping"})},
+                        }
+                    ]
+                    return self._write_json(
+                        200,
+                        {
+                            "id": "chatcmpl_fake_tools",
+                            "choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": "", "tool_calls": tool_calls}}],
+                            "usage": {"prompt_tokens": 100, "completion_tokens": 10},
+                            "model": model,
+                        },
+                    )
+
+                if has_tool_result:
+                    tool_msg = next((m for m in reversed(messages) if isinstance(m, dict) and m.get("role") == "tool"), {})
+                    text = f"tool_result:{tool_msg.get('content', '')}"
+                else:
+                    text = "OK"
+                return self._write_json(
+                    200,
+                    {
+                        "id": "chatcmpl_fake_ok",
+                        "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": text}}],
+                        "usage": {"prompt_tokens": 50, "completion_tokens": 5},
+                        "model": model,
+                    },
+                )
+
+            self._write_json(404, {"error": "not_found"})
+
+        def log_message(self, fmt, *args):  # pragma: no cover
+            return
+
+    return Handler

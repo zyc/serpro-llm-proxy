@@ -1,0 +1,353 @@
+from __future__ import annotations
+
+import json
+import uuid
+from dataclasses import dataclass
+
+
+@dataclass
+class TranslationOptions:
+    inject_tool_discipline: bool = True
+    force_tool_choice: str = ""
+
+
+class TranslationError(ValueError):
+    pass
+
+
+def anthropic_error(err_type: str, message: str) -> dict:
+    return {"type": "error", "error": {"type": err_type, "message": message}}
+
+
+def estimate_input_tokens(messages: list, system) -> int:
+    def est_text(text: str) -> int:
+        return max(1, (len(text) + 3) // 4) if text else 0
+
+    def est_block(block: dict) -> int:
+        btype = block.get("type")
+        if btype == "text":
+            return est_text(block.get("text", ""))
+        if btype == "image":
+            src = block.get("source") or {}
+            if src.get("type") == "base64":
+                size = len(src.get("data", ""))
+                return max(256, min(8192, size // 16 if size else 512))
+            return 512
+        if btype == "tool_use":
+            return est_text(json.dumps(block.get("input", {}), ensure_ascii=False)) + 16
+        if btype == "tool_result":
+            c = block.get("content", "")
+            if isinstance(c, str):
+                return est_text(c) + 16
+            if isinstance(c, list):
+                total = 16
+                for item in c:
+                    total += est_block(item if isinstance(item, dict) else {"type": "text", "text": str(item)})
+                return total
+        return 8
+
+    total = 0
+    if isinstance(system, str):
+        total += est_text(system) + 8
+    elif isinstance(system, list):
+        total += sum(est_block(b) for b in system if isinstance(b, dict))
+
+    for msg in messages or []:
+        total += 6
+        c = msg.get("content", "")
+        if isinstance(c, str):
+            total += est_text(c)
+        elif isinstance(c, list):
+            total += sum(est_block(b) for b in c if isinstance(b, dict))
+    return max(total, 1)
+
+
+def anthropic_system_to_openai_messages(system):
+    out = []
+    if isinstance(system, str) and system.strip():
+        out.append({"role": "system", "content": system})
+    elif isinstance(system, list):
+        texts = [b.get("text", "") for b in system if isinstance(b, dict) and b.get("type") == "text"]
+        if texts:
+            out.append({"role": "system", "content": "\n".join(t for t in texts if t)})
+    return out
+
+
+def _tool_discipline_system_message():
+    return {
+        "role": "system",
+        "content": (
+            "If tools are available and relevant, call a tool instead of claiming no access or simulating actions. "
+            "Do not pretend to run commands, browse, fetch, or inspect files. Emit tool calls when needed. "
+            "If a tool call fails due to sandbox, permission, access denied, or similar execution constraints, "
+            "prefer another tool call (or an adjusted command) when appropriate rather than stopping with a generic apology."
+        ),
+    }
+
+
+def _image_block_to_openai_part(block: dict):
+    source = block.get("source") or {}
+    if source.get("type") == "base64":
+        return {"type": "image_url", "image_url": {"url": f"data:{source.get('media_type', 'image/png')};base64,{source.get('data', '')}"}}
+    if source.get("type") == "url":
+        return {"type": "image_url", "image_url": {"url": source.get("url", "")}}
+    return None
+
+
+def _tool_result_content_to_text(block: dict) -> str:
+    tr = block.get("content", "")
+    if isinstance(tr, list):
+        parts = []
+        for p in tr:
+            if not isinstance(p, dict):
+                parts.append(str(p))
+                continue
+            if p.get("type") == "text":
+                parts.append(p.get("text", ""))
+            else:
+                parts.append(json.dumps(p, ensure_ascii=False))
+        tr = "\n".join(x for x in parts if x)
+    if not isinstance(tr, str):
+        tr = json.dumps(tr, ensure_ascii=False)
+    if block.get("is_error"):
+        return f"[tool_error]\n{tr}".rstrip()
+    return tr
+
+
+def _unsupported_block_error(role: str, btype: str | None) -> TranslationError:
+    if btype == "document":
+        return TranslationError(
+            "unsupported content block type 'document' (PDF/document translation is not implemented for this proxy yet)"
+        )
+    return TranslationError(f"unsupported content block type {btype!r} in {role} message")
+
+
+def _permission_error_text(text: str) -> bool:
+    if not text:
+        return False
+    t = text.lower()
+    needles = (
+        "permission denied",
+        "access denied",
+        "operation not permitted",
+        "sandbox",
+        "sandboxdenied",
+        "not authorized",
+        "forbidden",
+    )
+    return any(n in t for n in needles)
+
+
+def request_has_permission_denied_tool_result(messages: list) -> bool:
+    for msg in messages or []:
+        if not isinstance(msg, dict) or msg.get("role") != "user":
+            continue
+        content = msg.get("content")
+        if not isinstance(content, list):
+            continue
+        for block in content:
+            if not isinstance(block, dict) or block.get("type") != "tool_result":
+                continue
+            if block.get("is_error") and _permission_error_text(_tool_result_content_to_text(block)):
+                return True
+    return False
+
+
+def anthropic_messages_to_openai(messages: list):
+    out = []
+    for msg in messages or []:
+        role = msg.get("role", "user")
+        content = msg.get("content", "")
+        if isinstance(content, str):
+            out.append({"role": role, "content": content})
+            continue
+        if not isinstance(content, list):
+            out.append({"role": role, "content": str(content)})
+            continue
+
+        if role == "user" and any(isinstance(b, dict) and b.get("type") == "tool_result" for b in content):
+            text_parts = []
+            for block in content:
+                if not isinstance(block, dict):
+                    continue
+                if block.get("type") == "tool_result":
+                    tr = _tool_result_content_to_text(block)
+                    out.append({"role": "tool", "tool_call_id": block.get("tool_use_id", "tool_call_missing_id"), "content": tr})
+                elif block.get("type") == "text":
+                    text_parts.append(block.get("text", ""))
+                else:
+                    raise _unsupported_block_error(role, block.get("type"))
+            if text_parts:
+                out.append({"role": "user", "content": "\n".join(x for x in text_parts if x)})
+            continue
+
+        text_parts = []
+        multimodal_parts = []
+        tool_calls = []
+        for block in content:
+            if not isinstance(block, dict):
+                continue
+            btype = block.get("type")
+            if btype == "text":
+                text = block.get("text", "")
+                text_parts.append(text)
+                multimodal_parts.append({"type": "text", "text": text})
+            elif btype == "image":
+                img = _image_block_to_openai_part(block)
+                if img:
+                    multimodal_parts.append(img)
+                else:
+                    raise TranslationError("unsupported image block source format")
+            elif btype == "tool_use" and role == "assistant":
+                tool_calls.append(
+                    {
+                        "id": block.get("id") or f"toolu_{uuid.uuid4().hex[:12]}",
+                        "type": "function",
+                        "function": {
+                            "name": block.get("name", "tool"),
+                            "arguments": json.dumps(block.get("input", {}), ensure_ascii=False),
+                        },
+                    }
+                )
+            elif btype in ("tool_result",):
+                raise _unsupported_block_error(role, btype)
+            else:
+                raise _unsupported_block_error(role, btype)
+
+        if tool_calls:
+            out.append({"role": role, "content": "\n".join(x for x in text_parts if x), "tool_calls": tool_calls})
+            continue
+        if multimodal_parts and any(p.get("type") == "image_url" for p in multimodal_parts):
+            out.append({"role": role, "content": multimodal_parts})
+        else:
+            out.append({"role": role, "content": "\n".join(x for x in text_parts if x)})
+    return out
+
+
+def anthropic_tools_to_openai(tools):
+    mapped = []
+    for tool in tools or []:
+        if not isinstance(tool, dict) or not tool.get("name"):
+            continue
+        mapped.append(
+            {
+                "type": "function",
+                "function": {
+                    "name": tool["name"],
+                    "description": tool.get("description", ""),
+                    "parameters": tool.get("input_schema") or {"type": "object", "properties": {}},
+                },
+            }
+        )
+    return mapped
+
+
+def anthropic_to_openai(body: dict, options: TranslationOptions) -> dict:
+    messages = anthropic_system_to_openai_messages(body.get("system")) + anthropic_messages_to_openai(body.get("messages", []))
+    if body.get("tools") and options.inject_tool_discipline:
+        messages = [_tool_discipline_system_message()] + messages
+
+    payload = {"model": body["model"], "messages": messages}
+    for k in ("max_tokens", "temperature", "top_p"):
+        if k in body:
+            payload[k] = body[k]
+    if "stop_sequences" in body:
+        payload["stop"] = body["stop_sequences"]
+    if body.get("tools"):
+        tools = anthropic_tools_to_openai(body.get("tools"))
+        if tools:
+            payload["tools"] = tools
+            tc = body.get("tool_choice")
+            if isinstance(tc, dict):
+                ttype = tc.get("type")
+                if ttype == "any":
+                    payload["tool_choice"] = "auto"
+                elif ttype == "tool" and tc.get("name"):
+                    payload["tool_choice"] = {"type": "function", "function": {"name": tc["name"]}}
+                elif ttype == "none":
+                    payload["tool_choice"] = "none"
+            if options.force_tool_choice in ("auto", "required", "none"):
+                payload["tool_choice"] = options.force_tool_choice
+    return payload
+
+
+def _openai_finish_to_anthropic_stop(finish_reason):
+    if finish_reason == "length":
+        return "max_tokens"
+    if finish_reason == "tool_calls":
+        return "tool_use"
+    return "end_turn"
+
+
+def openai_to_anthropic(openai_resp: dict, requested_model: str) -> dict:
+    choice = (openai_resp.get("choices") or [{}])[0]
+    message = choice.get("message") or {}
+    text = message.get("content") if isinstance(message.get("content"), str) else ""
+    if not text:
+        text = message.get("reasoning_content") or ""
+    blocks = [{"type": "text", "text": text}] if text else []
+    for tc in message.get("tool_calls") or []:
+        if not isinstance(tc, dict):
+            continue
+        fn = tc.get("function") or {}
+        args = fn.get("arguments")
+        if isinstance(args, str):
+            try:
+                args = json.loads(args)
+            except json.JSONDecodeError:
+                args = {"raw": args}
+        if not isinstance(args, dict):
+            args = {}
+        blocks.append({"type": "tool_use", "id": tc.get("id") or f"toolu_{uuid.uuid4().hex[:12]}", "name": fn.get("name", "tool"), "input": args})
+
+    usage = openai_resp.get("usage") or {}
+    return {
+        "id": openai_resp.get("id", f"msg_{uuid.uuid4().hex}"),
+        "type": "message",
+        "role": "assistant",
+        "model": requested_model,
+        "content": blocks or [{"type": "text", "text": ""}],
+        "stop_reason": _openai_finish_to_anthropic_stop(choice.get("finish_reason")),
+        "stop_sequence": None,
+        "usage": {"input_tokens": usage.get("prompt_tokens", 0), "output_tokens": usage.get("completion_tokens", 0)},
+    }
+
+
+def anthropic_stream_events_from_response(anthropic_resp: dict):
+    usage = anthropic_resp.get("usage", {})
+    msg = dict(anthropic_resp)
+    msg["content"] = []
+    msg["stop_reason"] = None
+    msg["usage"] = {"input_tokens": usage.get("input_tokens", 0), "output_tokens": 0}
+    yield ("message_start", {"type": "message_start", "message": msg})
+    for idx, block in enumerate(anthropic_resp.get("content", [])):
+        if block.get("type") == "text":
+            yield ("content_block_start", {"type": "content_block_start", "index": idx, "content_block": {"type": "text", "text": ""}})
+            txt = block.get("text", "")
+            if txt:
+                yield ("content_block_delta", {"type": "content_block_delta", "index": idx, "delta": {"type": "text_delta", "text": txt}})
+            yield ("content_block_stop", {"type": "content_block_stop", "index": idx})
+        elif block.get("type") == "tool_use":
+            yield ("content_block_start", {"type": "content_block_start", "index": idx, "content_block": {"type": "tool_use", "id": block.get("id"), "name": block.get("name"), "input": {}}})
+            yield ("content_block_delta", {"type": "content_block_delta", "index": idx, "delta": {"type": "input_json_delta", "partial_json": json.dumps(block.get('input', {}), ensure_ascii=False)}})
+            yield ("content_block_stop", {"type": "content_block_stop", "index": idx})
+    yield ("message_delta", {"type": "message_delta", "delta": {"stop_reason": anthropic_resp.get("stop_reason"), "stop_sequence": anthropic_resp.get("stop_sequence")}, "usage": {"output_tokens": usage.get("output_tokens", 0)}})
+    yield ("message_stop", {"type": "message_stop"})
+
+
+def looks_like_tool_hallucination(text: str) -> bool:
+    if not text:
+        return False
+    t = text.lower()
+    return any(x in t for x in [
+        "vou usar a ferramenta", "simulando", "não tenho acesso direto", "não posso executar comandos",
+        "não tenho acesso em tempo real", "webfetch", "você precisará me fornecer",
+        "permission denied", "access denied", "sandbox"
+    ])
+
+
+def openai_message_summary(openai_resp: dict) -> dict:
+    choice = (openai_resp.get("choices") or [{}])[0]
+    msg = choice.get("message") or {}
+    text = msg.get("content") if isinstance(msg.get("content"), str) else (msg.get("reasoning_content") or "")
+    return {"finish_reason": choice.get("finish_reason"), "tool_calls": len(msg.get("tool_calls") or []), "text_preview": text[:200]}

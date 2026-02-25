@@ -1,0 +1,32 @@
+[tool.poetry]
+name = "anthropic-serpro-llm-proxy"
+version = "0.2.0"
+description = "Proxy local Anthropic -> OpenAI para uso com Claude Code e gateway SERPRO LLM"
+authors = ["zyc"]
+readme = "README.md"
+packages = [{ include = "anthropic_serpro_llm_proxy", from = "src" }]
+
+[tool.poetry.dependencies]
+python = ">=3.10,<4.0"
+
+[tool.poetry.group.dev.dependencies]
+pytest = "^8.4.1"
+pytest-cov = "^5.0.0"
+
+[tool.poetry.scripts]
+serpro-anthropic-proxy = "anthropic_serpro_llm_proxy.cli:main"
+
+[tool.pytest.ini_options]
+minversion = "8.0"
+testpaths = ["tests"]
+pythonpath = ["src"]
+addopts = "-ra -m 'not real_upstream and not claude_cli'"
+markers = [
+  "e2e: end-to-end tests",
+  "real_upstream: tests that hit the SERPRO real upstream (opt-in)",
+  "claude_cli: tests that use Claude CLI (opt-in)",
+]
+
+[build-system]
+requires = ["poetry-core>=1.9.0"]
+build-backend = "poetry.core.masonry.api"

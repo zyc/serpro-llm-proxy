@@ -1,11 +1,12 @@
-# Anthropic -> SERPRO LLM Proxy
+# SERPRO LLM Proxy
 
-Proxy local que expõe endpoints compatíveis com Anthropic (`/v1/messages`) e encaminha para o gateway SERPRO LLM (OpenAI-compatible, `/v1/chat/completions`), permitindo uso com Claude Code.
+Proxy local que expõe endpoints compatíveis com Anthropic (`/v1/messages`) e OpenAI (`/v1/chat/completions`) e encaminha para o gateway SERPRO LLM, permitindo uso com Claude Code e clientes OpenAI-compatible.
 
 ## Status
 
 - OAuth2 Client Credentials para SERPRO LLM com cache e renovação automática de token
 - Compatibilidade Anthropic básica (`messages`, `count_tokens`, streaming SSE, `tools/tool_use/tool_result`)
+- Endpoint OpenAI nativo (`/v1/chat/completions`) com pass-through (sem tradução, apenas gerenciamento de token OAuth2)
 - Preservação de `tool_result.is_error` (mapeado em `role=tool` com marcador de erro)
 - Retentativa heurística quando há erro de permissão/sandbox e o modelo deixa de emitir `tool_calls`
 - Estrutura em pacote Python (`src/`) com `Poetry`
@@ -22,11 +23,68 @@ Proxy local que expõe endpoints compatíveis com Anthropic (`/v1/messages`) e e
 ## Quickstart (Poetry)
 
 ```bash
-cd ~/dev/serpro/anthropic_serpro_llm_proxy
+cd ~/dev/serpro/serpro_llm_proxy
 poetry install --with dev
 cp .env.example .env  # ajuste com suas credenciais reais
-poetry run serpro-anthropic-proxy
+poetry run serpro-llm-proxy
 ```
+
+## Quickstart (Docker)
+
+### Com Docker Compose (recomendado)
+
+```bash
+cp .env.example .env  # ajuste com suas credenciais reais
+docker compose up --build
+```
+
+Para rodar em background:
+
+```bash
+docker compose up -d --build
+```
+
+### Com Docker direto
+
+```bash
+# 1. Configurar credenciais
+cp .env.example .env  # ajuste com suas credenciais reais
+
+# 2. Criar a imagem
+docker build -t serpro-llm-proxy .
+
+# 3. Rodar o container
+docker run -p 8787:8787 --env-file .env serpro-llm-proxy
+
+# Ou em background (detached):
+docker run -d --name serpro-proxy -p 8787:8787 --env-file .env serpro-llm-proxy
+```
+
+### Operações comuns
+
+```bash
+# Verificar se está funcionando
+curl http://127.0.0.1:8787/health
+
+# Ver logs (Docker Compose)
+docker compose logs -f
+
+# Ver logs (Docker direto)
+docker logs -f serpro-proxy
+
+# Parar (Docker Compose)
+docker compose down
+
+# Parar (Docker direto)
+docker stop serpro-proxy && docker rm serpro-proxy
+
+# Reconstruir após mudanças no código
+docker compose up -d --build
+# ou
+docker build -t serpro-llm-proxy . && docker run -d --name serpro-proxy -p 8787:8787 --env-file .env serpro-llm-proxy
+```
+
+O proxy estará disponível em `http://127.0.0.1:8787`.
 
 ## Configuração (`.env`)
 
@@ -42,7 +100,11 @@ SERPRO_LLM_CLIENT_SECRET="<SEU_CLIENT_SECRET>"
 PROXY_PORT=8787
 ```
 
-## Uso com Claude Code
+## Uso com Clientes
+
+O proxy suporta clientes Anthropic (Claude Code) e OpenAI-compatible. As variáveis abaixo são do **cliente**, não do proxy.
+
+### Claude Code (API Anthropic)
 
 ```bash
 ANTHROPIC_BASE_URL="http://127.0.0.1:8787" \
@@ -50,11 +112,37 @@ ANTHROPIC_AUTH_TOKEN="dummy" \
 claude --model gpt-oss-120b
 ```
 
-Notas:
+### Clientes OpenAI-compatible (Python, curl, etc.)
 
-- O proxy não precisa de token estático quando `SERPRO_LLM_AUTH_URL`, `SERPRO_LLM_CLIENT_ID` e `SERPRO_LLM_CLIENT_SECRET` estão configurados.
-- O `claude` CLI ainda costuma exigir `ANTHROPIC_AUTH_TOKEN` localmente; pode ser dummy.
-- O proxy ignora esse token, exceto se `PROXY_LOCAL_API_KEY` estiver configurada.
+```bash
+export OPENAI_BASE_URL="http://127.0.0.1:8787/v1"
+export OPENAI_API_KEY="dummy"
+```
+
+Exemplo com Python:
+
+```python
+from openai import OpenAI
+
+client = OpenAI(base_url="http://127.0.0.1:8787/v1", api_key="dummy")
+response = client.chat.completions.create(
+    model="gpt-oss-120b",
+    messages=[{"role": "user", "content": "Olá!"}]
+)
+```
+
+Exemplo com curl:
+
+```bash
+curl http://127.0.0.1:8787/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{"model": "gpt-oss-120b", "messages": [{"role": "user", "content": "Olá!"}]}'
+```
+
+### Notas
+
+- O proxy gerencia OAuth2 automaticamente; o token do cliente (`ANTHROPIC_AUTH_TOKEN`, `OPENAI_API_KEY`) pode ser qualquer valor.
+- Se `PROXY_LOCAL_API_KEY` estiver configurada, o proxy valida o token do cliente contra esse valor.
 
 ## Garantias e Limites (Importante)
 
@@ -131,7 +219,7 @@ Workflow: `.github/workflows/ci.yml`
 ## Estrutura do projeto
 
 ```text
-src/anthropic_serpro_llm_proxy/
+src/serpro_llm_proxy/
   cli.py
   config.py
   auth.py
@@ -148,34 +236,68 @@ pyproject.toml          # Poetry
 poetry.lock
 ```
 
-## Variáveis úteis
+## Variáveis de Ambiente
 
-- `SERPRO_LLM_BASE_URL`
-- `SERPRO_LLM_AUTH_URL`
-- `SERPRO_LLM_CLIENT_ID`
-- `SERPRO_LLM_CLIENT_SECRET`
-- `SERPRO_LLM_ACCESS_TOKEN` (fallback/manual)
-- `PROXY_OAUTH_REFRESH_SKEW_SECS` (default `30`)
-- `PROXY_LOCAL_API_KEY`
-- `PROXY_HOST` (default `127.0.0.1`)
-- `PROXY_PORT` (default `8787`)
-- `PROXY_DEBUG=1`
-- `PROXY_LOG_JSON=1`
-- `PROXY_UPSTREAM_TIMEOUT` (default `180`)
-- `PROXY_TOKENIZER_MODE` (default `model-aware`; opções: `model-aware`, `heuristic`)
-- `PROXY_TRACE_TOOLS=1`
-- `PROXY_FORCE_TOOL_CHOICE=required`
-- `PROXY_RETRY_TOOL_HALLUCINATION=1`
-  - também ajuda em cenários onde houve `tool_result` com erro de permissão/sandbox e o modelo parou de chamar tools
-- `PROXY_INJECT_TOOL_DISCIPLINE=1`
+### Variáveis do Proxy (servidor)
+
+**Upstream SERPRO:**
+
+| Variável | Descrição |
+|----------|-----------|
+| `SERPRO_LLM_BASE_URL` | URL base do gateway SERPRO LLM |
+| `SERPRO_LLM_AUTH_URL` | URL do endpoint OAuth2 token |
+| `SERPRO_LLM_CLIENT_ID` | Client ID para OAuth2 |
+| `SERPRO_LLM_CLIENT_SECRET` | Client Secret para OAuth2 |
+| `SERPRO_LLM_ACCESS_TOKEN` | Token estático (fallback, se não usar OAuth2) |
+
+**Configuração do proxy:**
+
+| Variável | Default | Descrição |
+|----------|---------|-----------|
+| `PROXY_HOST` | `127.0.0.1` | Host para bind do servidor |
+| `PROXY_PORT` | `8787` | Porta do servidor |
+| `PROXY_LOCAL_API_KEY` | - | Se definida, valida token do cliente |
+| `PROXY_UPSTREAM_TIMEOUT` | `180` | Timeout em segundos para upstream |
+| `PROXY_OAUTH_REFRESH_SKEW_SECS` | `30` | Antecedência para renovar token OAuth2 |
+| `PROXY_TOKENIZER_MODE` | `model-aware` | Modo de contagem de tokens (`model-aware`, `heuristic`) |
+| `PROXY_DEBUG` | - | Ativa logs de debug |
+| `PROXY_LOG_JSON` | - | Logs em formato JSON |
+| `PROXY_TRACE_TOOLS` | - | Log detalhado de tool calls |
+| `PROXY_FORCE_TOOL_CHOICE` | - | Força `tool_choice` (ex: `required`) |
+| `PROXY_RETRY_TOOL_HALLUCINATION` | - | Retenta quando modelo para de chamar tools após erro |
+| `PROXY_INJECT_TOOL_DISCIPLINE` | - | Injeta instruções de disciplina de tools |
+
+### Variáveis do Cliente (não são do proxy)
+
+Estas variáveis são usadas pelos **clientes** para se conectar ao proxy:
+
+| Cliente | Variável | Valor |
+|---------|----------|-------|
+| Claude Code | `ANTHROPIC_BASE_URL` | `http://127.0.0.1:8787` |
+| Claude Code | `ANTHROPIC_AUTH_TOKEN` | qualquer valor (ex: `dummy`) |
+| OpenAI SDK | `OPENAI_BASE_URL` | `http://127.0.0.1:8787/v1` |
+| OpenAI SDK | `OPENAI_API_KEY` | qualquer valor (ex: `dummy`) |
+
+**Nota:** O proxy ignora o token do cliente, exceto se `PROXY_LOCAL_API_KEY` estiver configurada.
 
 ## Endpoints suportados
 
-- `POST /v1/messages` (com `stream`)
-- `POST /v1/messages/count_tokens`
+### Anthropic API (com tradução Anthropic → OpenAI)
+
+- `POST /v1/messages` (com `stream`) - traduz para `/v1/chat/completions` do upstream
+- `POST /v1/messages/count_tokens` - estimativa heurística de tokens
+
+### OpenAI API (pass-through, sem tradução)
+
+- `POST /v1/chat/completions` - passa direto para o upstream, apenas aplica token OAuth2
+
+### Utilitários
+
 - `POST /api/event_logging/batch` (noop/200)
 - `GET /health`
 - `GET /v1/models`
+
+**Nota:** O endpoint OpenAI `/v1/chat/completions` permite que clientes OpenAI-compatible usem o proxy diretamente, sem tradução de protocolo - apenas com gerenciamento de credenciais OAuth2.
 
 ## Comportamento atual para PDFs/Documentos
 

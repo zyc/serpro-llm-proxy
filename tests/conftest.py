@@ -11,9 +11,9 @@ from typing import Any
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
-from anthropic_serpro_llm_proxy.config import ProxyConfig
-from anthropic_serpro_llm_proxy.logging_utils import Logger
-from anthropic_serpro_llm_proxy.server import make_handler
+from serpro_llm_proxy.config import ProxyConfig
+from serpro_llm_proxy.logging_utils import Logger
+from serpro_llm_proxy.server import make_handler
 
 
 def find_free_port(host: str = "127.0.0.1") -> int:

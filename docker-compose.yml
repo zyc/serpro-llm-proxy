@@ -1,0 +1,10 @@
+services:
+  proxy:
+    build: .
+    ports:
+      - "8787:8787"
+    env_file:
+      - .env
+    environment:
+      - PROXY_HOST=0.0.0.0
+    restart: unless-stopped

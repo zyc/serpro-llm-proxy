@@ -11,8 +11,8 @@ from pathlib import Path
 
 import pytest
 
-from anthropic_serpro_llm_proxy.config import ProxyConfig, load_dotenv_if_present
-from anthropic_serpro_llm_proxy.logging_utils import Logger
+from serpro_llm_proxy.config import ProxyConfig, load_dotenv_if_present
+from serpro_llm_proxy.logging_utils import Logger
 from tests.conftest import find_free_port, running_real_proxy
 
 # pylint: disable=missing-class-docstring,missing-function-docstring,too-few-public-methods

@@ -1,10 +1,10 @@
 [tool.poetry]
-name = "anthropic-serpro-llm-proxy"
-version = "0.2.0"
-description = "Proxy local Anthropic -> OpenAI para uso com Claude Code e gateway SERPRO LLM"
+name = "serpro-llm-proxy"
+version = "0.3.0"
+description = "Proxy local com suporte a APIs Anthropic e OpenAI para gateway SERPRO LLM"
 authors = ["zyc"]
 readme = "README.md"
-packages = [{ include = "anthropic_serpro_llm_proxy", from = "src" }]
+packages = [{ include = "serpro_llm_proxy", from = "src" }]
 
 [tool.poetry.dependencies]
 python = ">=3.10,<4.0"
@@ -17,7 +17,7 @@ mypy = "^1.15.0"
 pylint = "^4.0.5"
 
 [tool.poetry.scripts]
-serpro-anthropic-proxy = "anthropic_serpro_llm_proxy.cli:main"
+serpro-llm-proxy = "serpro_llm_proxy.cli:main"
 
 [tool.pytest.ini_options]
 minversion = "8.0"
@@ -39,7 +39,7 @@ select = ["E", "F", "I", "W"]
 ignore = ["E501"]
 
 [tool.ruff.lint.isort]
-known-first-party = ["anthropic_serpro_llm_proxy"]
+known-first-party = ["serpro_llm_proxy"]
 
 [tool.mypy]
 python_version = "3.10"

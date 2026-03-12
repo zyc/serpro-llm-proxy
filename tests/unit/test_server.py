@@ -7,7 +7,7 @@ from typing import cast
 
 import pytest
 
-from anthropic_serpro_llm_proxy.server import _is_client_disconnect_error, _write_json, _write_sse
+from serpro_llm_proxy.server import _is_client_disconnect_error, _write_json, _write_sse
 
 
 class _RaisingWriter:

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import pytest
 
-from anthropic_serpro_llm_proxy.translator import (
+from serpro_llm_proxy.translator import (
     TranslationError,
     TranslationOptions,
     anthropic_stream_events_from_response,

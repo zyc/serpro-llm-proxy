@@ -6,7 +6,7 @@ import os
 
 import pytest
 
-from anthropic_serpro_llm_proxy.config import ProxyConfig, load_dotenv_if_present
+from serpro_llm_proxy.config import ProxyConfig, load_dotenv_if_present
 from tests.conftest import http_json, running_real_proxy
 
 TEST_ENV_FILE = "tests/env/.env.test.e2e"

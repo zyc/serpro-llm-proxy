@@ -6,30 +6,30 @@ Traduzir chamadas Anthropic Messages (usadas pelo Claude Code) para o gateway SE
 
 ## Estrutura de código
 
-- `src/anthropic_serpro_llm_proxy/cli.py`
+- `src/serpro_llm_proxy/cli.py`
   - Entry point (CLI)
   - Carrega `.env`
   - Monta `ProxyConfig`
   - Inicializa logger e servidor
-- `src/anthropic_serpro_llm_proxy/config.py`
+- `src/serpro_llm_proxy/config.py`
   - Leitura de env/CLI
   - Loader simples de `.env`
-- `src/anthropic_serpro_llm_proxy/auth.py`
+- `src/serpro_llm_proxy/auth.py`
   - `UpstreamAuthProvider`
   - OAuth2 Client Credentials com cache e refresh
   - Fallback opcional para token estático
-- `src/anthropic_serpro_llm_proxy/server.py`
+- `src/serpro_llm_proxy/server.py`
   - HTTP server local (`ThreadingHTTPServer`)
   - Endpoints Anthropic-compatible
   - Chamada upstream + retry em `401` com refresh de token
   - Validação de erros de tradução (`400 invalid_request_error`)
-- `src/anthropic_serpro_llm_proxy/translator.py`
+- `src/serpro_llm_proxy/translator.py`
   - Tradução Anthropic -> OpenAI
   - Tradução OpenAI -> Anthropic
   - Eventos SSE para streaming
   - Estimativa heurística de tokens
   - Preservação de `tool_result.is_error` para melhorar retentativas de tool
-- `src/anthropic_serpro_llm_proxy/logging_utils.py`
+- `src/serpro_llm_proxy/logging_utils.py`
   - Logger JSON/texto
 
 ## Fluxo de autenticação (SERPRO LLM)

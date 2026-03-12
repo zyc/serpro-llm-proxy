@@ -4,7 +4,7 @@ import os
 
 import pytest
 
-from anthropic_serpro_llm_proxy.config import (
+from serpro_llm_proxy.config import (
     ProxyConfig,
     _normalize_upstream_base_url,
     load_dotenv_if_present,

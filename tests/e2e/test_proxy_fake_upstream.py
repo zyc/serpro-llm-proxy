@@ -9,9 +9,9 @@ from http.server import ThreadingHTTPServer
 
 import pytest
 
-from anthropic_serpro_llm_proxy.config import ProxyConfig
-from anthropic_serpro_llm_proxy.logging_utils import Logger
-from anthropic_serpro_llm_proxy.server import make_handler
+from serpro_llm_proxy.config import ProxyConfig
+from serpro_llm_proxy.logging_utils import Logger
+from serpro_llm_proxy.server import make_handler
 from tests.conftest import find_free_port, http_json, http_text, running_http_server
 
 from .fake_upstream import FakeUpstreamState, make_fake_upstream_handler
@@ -517,3 +517,81 @@ def test_concurrent_requests_share_single_oauth_refresh_per_burst():
         with ThreadPoolExecutor(max_workers=8) as ex:
             list(ex.map(lambda _: call_once(), range(8)))
         assert fake.token_requests == 2
+
+
+@pytest.mark.e2e
+def test_openai_native_endpoint_passthrough_with_oauth_token():
+    """OpenAI /v1/chat/completions requests pass through without translation, using OAuth token."""
+    state = FakeUpstreamState()
+    with _running_proxy_against_fake(state) as (fake, proxy_url):
+        # Send OpenAI-format request directly
+        status, body = http_json(
+            "POST",
+            f"{proxy_url}/v1/chat/completions",
+            payload={
+                "model": "gpt-oss-120b",
+                "max_tokens": 32,
+                "messages": [{"role": "user", "content": "Say OK"}],
+            },
+        )
+        assert status == 200
+        # Response should be in OpenAI format (not translated to Anthropic)
+        assert "choices" in body
+        assert body["choices"][0]["message"]["content"] == "OK"
+        assert body["choices"][0]["finish_reason"] == "stop"
+        # OAuth token should have been used
+        assert fake.token_requests >= 1
+        assert fake.chat_requests == 1
+
+
+@pytest.mark.e2e
+def test_openai_native_endpoint_with_tools_passthrough():
+    """OpenAI /v1/chat/completions with tools passes through without modification."""
+    state = FakeUpstreamState()
+    with _running_proxy_against_fake(state) as (fake, proxy_url):
+        status, body = http_json(
+            "POST",
+            f"{proxy_url}/v1/chat/completions",
+            payload={
+                "model": "gpt-oss-120b",
+                "max_tokens": 64,
+                "messages": [{"role": "user", "content": "Use a tool"}],
+                "tools": [
+                    {
+                        "type": "function",
+                        "function": {
+                            "name": "echo_tool",
+                            "description": "Echo",
+                            "parameters": {"type": "object", "properties": {"text": {"type": "string"}}},
+                        },
+                    }
+                ],
+                "tool_choice": {"type": "function", "function": {"name": "echo_tool"}},
+            },
+        )
+        assert status == 200
+        assert "choices" in body
+        # Tool call should be in OpenAI format
+        tool_calls = body["choices"][0]["message"].get("tool_calls", [])
+        assert len(tool_calls) >= 1
+        assert tool_calls[0]["function"]["name"] == "echo_tool"
+        # Payload should have been passed through unchanged (no Anthropic→OpenAI translation)
+        assert fake.last_chat_payload is not None
+        assert fake.last_chat_payload.get("tool_choice") == {"type": "function", "function": {"name": "echo_tool"}}
+
+
+@pytest.mark.e2e
+def test_openai_native_endpoint_returns_errors_in_openai_format():
+    """OpenAI /v1/chat/completions errors should be in OpenAI format."""
+    state = FakeUpstreamState()
+    with _running_proxy_against_fake(state) as (_, proxy_url):
+        # Missing required fields
+        status, body = http_json(
+            "POST",
+            f"{proxy_url}/v1/chat/completions",
+            payload={"model": "gpt-oss-120b"},  # missing messages
+        )
+        assert status == 400
+        assert "error" in body
+        assert body["error"]["type"] == "invalid_request_error"
+        assert "messages" in body["error"]["message"]

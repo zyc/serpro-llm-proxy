@@ -161,7 +161,7 @@ def make_handler(cfg: ProxyConfig, logger: Any):  # pylint: disable=too-many-sta
         # pylint: disable=invalid-name,attribute-defined-outside-init
         """Anthropic-compatible HTTP handler backed by the SERPRO/OpenAI upstream."""
 
-        server_version = "SERPROAnthropicProxy/0.3"
+        server_version = "SERPROLLMProxy/0.3"
 
         def _route_key(self):
             parts = urlsplit(self.path)
@@ -218,7 +218,7 @@ def make_handler(cfg: ProxyConfig, logger: Any):  # pylint: disable=too-many-sta
                     200,
                     {
                         "ok": True,
-                        "service": "anthropic_serpro_llm_proxy",
+                        "service": "serpro_llm_proxy",
                         "upstream_base": cfg.upstream_base,
                         "upstream_auth_mode": upstream_auth.mode,
                         "tokenizer_mode": cfg.tokenizer_mode,
@@ -307,6 +307,11 @@ def make_handler(cfg: ProxyConfig, logger: Any):  # pylint: disable=too-many-sta
                     req_id=req_id,
                     path=path,
                 )
+
+            # OpenAI-native endpoint: pass-through with OAuth token management
+            if path == "/v1/chat/completions":
+                return self._handle_openai_passthrough(body, req_id, path)
+
             if path != "/v1/messages":
                 return self._write_json_response(
                     404,
@@ -531,6 +536,111 @@ def make_handler(cfg: ProxyConfig, logger: Any):  # pylint: disable=too-many-sta
                 anthropic_resp,
                 method="POST",
                 phase="write_json_response",
+                req_id=req_id,
+                path=path,
+            )
+
+        def _handle_openai_passthrough(self, body: dict, req_id: str, path: str):
+            """Handle OpenAI-native requests with pass-through (no translation, only OAuth token)."""
+            if not cfg.upstream_base or not upstream_auth.is_configured():
+                missing_cfg_detail = (
+                    "missing upstream config (set SERPRO_LLM_BASE_URL and OAuth2 vars "
+                    "SERPRO_LLM_AUTH_URL/SERPRO_LLM_CLIENT_ID/SERPRO_LLM_CLIENT_SECRET, "
+                    "or static token SERPRO_LLM_ACCESS_TOKEN)"
+                )
+                return self._write_json_response(
+                    500,
+                    {"error": {"message": missing_cfg_detail, "type": "server_error"}},
+                    method="POST",
+                    phase="openai_missing_upstream_config",
+                    req_id=req_id,
+                    path=path,
+                )
+
+            if "model" not in body or "messages" not in body:
+                return self._write_json_response(
+                    400,
+                    {"error": {"message": "model and messages are required", "type": "invalid_request_error"}},
+                    method="POST",
+                    phase="openai_missing_required_fields",
+                    req_id=req_id,
+                    path=path,
+                )
+
+            logger.log(
+                "info",
+                "request",
+                req_id=req_id,
+                path=path,
+                api_format="openai",
+                model=body.get("model"),
+                stream=bool(body.get("stream")),
+                message_count=len(body.get("messages", [])),
+                has_tools=bool(body.get("tools")),
+            )
+
+            try:
+                upstream_json = _call_upstream(cfg, upstream_auth, body, logger, req_id)
+            except HTTPError as exc:
+                detail = exc.read().decode("utf-8", errors="replace")
+                logger.log(
+                    "error" if exc.code >= 500 else "warn",
+                    "upstream_http_error",
+                    req_id=req_id,
+                    api_format="openai",
+                    status=exc.code,
+                    detail_preview=_truncate_log_text(detail),
+                )
+                try:
+                    error_json = json.loads(detail)
+                except json.JSONDecodeError:
+                    error_json = {"error": {"message": detail, "type": "api_error"}}
+                return self._write_json_response(
+                    exc.code,
+                    error_json,
+                    method="POST",
+                    phase="openai_upstream_http_error",
+                    req_id=req_id,
+                    path=path,
+                )
+            except URLError as exc:
+                logger.log("error", "upstream_unreachable", req_id=req_id, api_format="openai", detail=str(exc))
+                return self._write_json_response(
+                    502,
+                    {"error": {"message": str(exc), "type": "api_error"}},
+                    method="POST",
+                    phase="openai_upstream_unreachable",
+                    req_id=req_id,
+                    path=path,
+                )
+            except Exception as exc:  # pylint: disable=broad-exception-caught
+                logger.log("error", "upstream_invalid_response", req_id=req_id, api_format="openai", detail=str(exc))
+                return self._write_json_response(
+                    502,
+                    {"error": {"message": str(exc), "type": "api_error"}},
+                    method="POST",
+                    phase="openai_upstream_invalid_response",
+                    req_id=req_id,
+                    path=path,
+                )
+
+            logger.log(
+                "info",
+                "response",
+                req_id=req_id,
+                api_format="openai",
+                finish_reason=upstream_json.get("choices", [{}])[0].get("finish_reason"),
+                prompt_tokens=upstream_json.get("usage", {}).get("prompt_tokens", 0),
+                completion_tokens=upstream_json.get("usage", {}).get("completion_tokens", 0),
+            )
+
+            # OpenAI streaming not yet implemented - return non-streamed response
+            # TODO: implement SSE streaming for OpenAI format if needed
+            return self._write_json_response(
+                200,
+                upstream_json,
+                method="POST",
+                phase="openai_response",
                 req_id=req_id,
                 path=path,
             )

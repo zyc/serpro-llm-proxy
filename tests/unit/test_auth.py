@@ -1,8 +1,8 @@
 from __future__ import annotations
 
-from anthropic_serpro_llm_proxy.auth import UpstreamAuthProvider
-from anthropic_serpro_llm_proxy.config import ProxyConfig
-from anthropic_serpro_llm_proxy.logging_utils import Logger
+from serpro_llm_proxy.auth import UpstreamAuthProvider
+from serpro_llm_proxy.config import ProxyConfig
+from serpro_llm_proxy.logging_utils import Logger
 
 
 def _cfg(**overrides) -> ProxyConfig:

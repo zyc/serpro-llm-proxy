@@ -1,4 +1,4 @@
-# Continuidade - Proxy Anthropic -> SERPRO LLM
+# Continuidade - SERPRO LLM Proxy
 
 ## Objetivo
 
@@ -26,7 +26,7 @@ Conclusão: precisava de proxy de tradução Anthropic -> OpenAI.
 - `translator.py`: tradução Anthropic <-> OpenAI, token count heurístico, heurísticas de tools
 - `server.py`: servidor HTTP, handler, integração upstream
 - `README.md`: instruções de uso
-- `pyproject.toml`: pacote/CLI `serpro-anthropic-proxy`
+- `pyproject.toml`: pacote/CLI `serpro-llm-proxy`
 
 ## Funcionalidades implementadas
 
@@ -74,7 +74,7 @@ Resultados observados:
 ### Subir proxy (modo debug com melhorias de tools)
 
 ```bash
-cd ~/dev/serpro/anthropic_serpro_llm_proxy
+cd ~/dev/serpro/serpro_llm_proxy
 
 OPENAI_BASE_URL="https://api-serprollm.ni.estaleiro.serpro.gov.br/gateway" \
 OPENAI_API_KEY="<TOKEN_REAL>" \
